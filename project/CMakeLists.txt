@@ -69,7 +69,7 @@ add_library(wml_lua STATIC ${WML_LUA_SOURCES} src/wml/lua_utf8_files.c)
 target_include_directories(wml_lua PUBLIC ${lua_SOURCE_DIR})
 target_compile_definitions(wml_lua PRIVATE _CRT_SECURE_NO_WARNINGS)
 # Lua opens files by UTF-8 name (mods in a folder with non-ASCII characters).
-target_compile_options(wml_lua PRIVATE "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/src/wml/lua_utf8_files.h")
+target_compile_options(wml_lua PRIVATE "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/src/wml/lua_utf8_files.h\"")
 
 add_library(wml_minhook STATIC
     ${minhook_SOURCE_DIR}/src/buffer.c
@@ -247,7 +247,7 @@ if(TARGET saintsrow_recompiled)
         # No FMA3: replace the runtime's slow software std::fma in the
         # recompiled code with an exact fast path (src/fast_fma.h).
         target_compile_options(saintsrow_recompiled PRIVATE
-            "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/src/fast_fma.h")
+            "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/src/fast_fma.h\"")
     endif()
 endif()
 target_include_directories(saintsrow PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../modding/include)
