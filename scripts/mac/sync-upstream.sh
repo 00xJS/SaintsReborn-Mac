@@ -29,6 +29,7 @@ grep -q "Saints Reborn on Mac" README.md || fail "README.md is no longer the Mac
 [ "$(grep -c "^## Credits" README.md)" = "1" ] || fail "README.md has a duplicated Credits section after the merge; keep one."
 grep -q "Saints Reborn by Whompay" NOTICE || fail "the upstream NOTICE text is missing."
 grep -q "Saints Reborn on Mac" NOTICE || fail "the Mac addendum in NOTICE was lost."
+grep -q "00xJS/SaintsReborn-Mac.git" "Install Saints Reborn.command" || fail "the installer would download from upstream instead of this repository."
 grep -q "whompay/SaintsReborn'" .github/workflows/setup-app.yml || fail "the upstream Setup workflow would run in this fork again (.github/workflows/setup-app.yml)."
 if ! grep -q "^/prefix/$" .gitignore; then
   printf '\n# macOS setup (scripts/setup-mac.sh)\n/prefix/\n/Saints Reborn.app/\n/config/generated/\n.DS_Store\n' >> .gitignore

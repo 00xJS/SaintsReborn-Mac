@@ -1,5 +1,7 @@
 /build/
 /dist/
+# Recompiled code, written by the build (project/saintsrow_manifest.toml)
+/project/generated/
 *.iso
 installer/out/
 installer/target/
@@ -30,5 +32,4 @@ server/gangs/node_modules/
 # macOS setup (scripts/setup-mac.sh)
 /prefix/
 /Saints Reborn.app/
-/config/generated/
 .DS_Store

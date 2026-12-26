@@ -19,7 +19,12 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <csetjmp>
+#include <memory>
+#include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -134,6 +139,7 @@ struct RemoteIn {
   uint32_t last_pose=0;                  // network thread: newest pose sequence
   uint8_t appearance=0;                  // (protocol 12) the WAP1 version in pose.model / look (0: none yet)
   std::vector<uint8_t> worn; bool worn_new=false;
+  std::vector<uint16_t> worn_cuts;       // (clothing.h GetCuts) worn's cut and variant ids, 2 per item; empty: their game sends none
   std::vector<float> morphs; bool morphs_new=false;
   std::vector<uint8_t> extras; bool extras_new=false;
   std::string name, model;               // their name; the model shown for them (overlay)
@@ -153,6 +159,12 @@ bool RemotePos(int slot,float* out) {
   const PlayerPose& p=remote_in[slot].pose;
   if(!p.sequence || !Present(slot)) return false;
   std::memcpy(out,p.pos,sizeof(p.pos));
+  return true;
+}
+bool RemotePoseOf(int slot,PlayerPose& out) {   // (its newest pose, whole)
+  std::lock_guard lock(pose_mutex);
+  if(slot<0 || slot>=kSlots || !remote_in[slot].pose.sequence || !Present(slot)) return false;
+  out=remote_in[slot].pose;
   return true;
 }
 constexpr char kFallbackModel[]="PD_X_M_GenericYoung-01";
@@ -188,13 +200,23 @@ std::atomic<bool> hosting{false};
 //   WorldCarId / OurCharacter: a copy; WorldSends / world_reg.Find: its own),
 //   not about the game.
 std::atomic<uint8_t> session_host{0};
+// (Dedicated server, server/dedicated) The session host is a server with no
+// player, no character and no world of its own (net.h kHostDedicated, from
+// kJoinOk). Its slot then isn't in present_mask / player_count: no avatar, no
+// name tag or map arrow, no row in the player list, nothing waits for its pose
+// and nothing counts it as a player. What it sends (the clock, the weather,
+// the mission lock, the roster, chat) is still taken by SessionHost().
+std::atomic<bool> host_dedicated{false};
+std::string server_password;       // mod.ini [settings] server_password: sent (hashed with the join's token, net.h kJoinPass) to a host that asks for one
+bool server_area_told=false;       // game thread: this session's "the server needs world_mode = shared" notice shown
 bool world_mode_shared=false;      // mod.ini [settings] world_mode = shared (3.0)
+bool parked_shared=true;           // mod.ini [settings] parked_shared = 1 (shared only): parked cars stream too, a parking spot belongs to one game
 bool handover=true;                // mod.ini [settings] handover = 1 (3.0 phase 3, shared only): people and traffic change owner in place
 bool host_migration=false;         // mod.ini [settings] host_migration = 1 (3.0 phase 4, shared only): the session goes on when its host leaves
 bool pose_tiers=true;              // mod.ini [settings] pose_tiers = 1 (protocol 12): the session host passes poses on by distance (30 / 10 / 5 / 3 a second)
 uint32_t send_pacing_ms=10;        // mod.ini [settings] send_pacing_ms (protocol 12): a link's packets of unreliable messages alone at most once per this many ms (0: every pass)
-int max_players=8;                 // mod.ini [settings] max_players (3.0, 2-12): the session host refuses a join past it; the slots stay 12
-std::atomic<int> session_max{8};   // the session's cap (the session host's max_players; network thread, for the player list)
+int max_players=12;                // mod.ini [settings] max_players (3.0, 2-12): the session host refuses a join past it; the slots stay 12
+std::atomic<int> session_max{12};  // the session's cap (the session host's max_players; network thread, for the player list)
 uint8_t SessionHost() { return session_host.load(); }
 bool IsSessionHost() { return hosting.load(); }
 bool OwnsWorld() { return world_mode_shared || IsSessionHost(); }    // this game's registry streams to other games
@@ -212,7 +234,10 @@ std::atomic<uint32_t> mission_lock_hash{0};               // ... and the mission
 uint8_t MissionHost() { return world_mode_shared ? mission_lock_slot.load() : SessionHost(); }
 bool IsMissionHost() { return world_mode_shared ? mission_lock_slot.load()!=kNoMissionHost && mission_lock_slot.load()==my_slot.load() : IsSessionHost(); }
 std::atomic<bool> stop_thread{false};
-std::thread net_thread;
+// Never destroyed (2026-12-21): a game on SDK v0.15 ends its process normally, which destroys this DLL's globals
+// after Windows has ended the other threads. A game closed with a session open still had this thread joinable
+// there, and std::thread's destructor then calls std::terminate (0xC0000409 on every close while hosting).
+std::thread& net_thread = *new std::thread;
 std::mutex status_mutex;
 std::string status = "F6 open  |  1 host  2 join  3 stop  4 host online  5 copy of you";
 std::string host_ip = "127.0.0.1";   // (status_mutex: a host migration moves it, on the network thread)
@@ -247,6 +272,26 @@ bool share_mission_cars=false;            // mod.ini mission_cars = 1
 // of it (kEventMissionCars a[0] | 1 << 9); the cars co-op or a mirrored script hides lose their collision as well.
 bool share_player_mission_cars=true;      // mod.ini player_mission_cars = 1
 bool hidden_cars_unsolid=true;            // mod.ini hidden_cars_ghost = 1 (the default): a hidden car isn't solid
+// (issue #92, research notes/server/mission_credit.md) What the mission host's
+// script counts from every player, not only its own:
+// - mission_credit: a hit of another player on a person the mission made
+//   invulnerable "except to the player" lands (the kill targets of vk01, lc03,
+//   lc05, vk05, tss02: only the mission host could kill them);
+// - activity_scores: the points a player makes in its own copy of the mission
+//   host's activity (Insurance Fraud, Mayhem) go to the mission host's score,
+//   and every game shows that one score;
+// - mission_crew_cars (experimental, off): a mission car of the mission host's
+//   with one of its people in it streams as one a player sat in does, and the
+//   other games hide their own copy of it with its people, so nobody gets into
+//   a car the mission host's game doesn't have (it made a second car there).
+bool mission_credit=true;                 // mod.ini mission_credit = 1
+bool share_activity_scores=true;          // mod.ini activity_scores = 1
+bool share_crew_mission_cars=false;       // mod.ini mission_crew_cars = 0
+struct MissionCreditCounts { unsigned opened=0, kills=0, local_only=0, points_sent=0, adds_sent=0, points_added=0, adds=0, adds_refused=0, totals_sent=0, totals_taken=0, writes=0, crew_cars=0, crew_hidden=0, crew_shown=0; } credit_n;   // 10 s
+void TakeActivityScore(struct GuestScratch& scratch,const struct Event& e,uint64_t now);
+void TakeLevelDeath(struct GuestScratch& scratch,const struct Event& e);
+void TakePedAim(const struct Event& e,uint64_t now);
+bool ModelName(uint32_t human,char* out,size_t size);
 std::array<uint64_t,kSlots> mission_cars_ack{};   // host, game thread: each member's last kEventMissionCarsOn
 void ShareMissionCars(uint64_t now);              // (with the world stream's member side)
 void UpdateMissionCars(struct GuestScratch& scratch,uint32_t player,uint64_t now);
@@ -256,6 +301,7 @@ bool WorldStreamsToEveryMember(uint32_t id);         // (the world stream, below
 void TakeMissionCarsEvent(const struct Event& e,bool from_host,uint8_t origin,uint64_t now);
 void TakeModelRoom(const struct Event& e,uint8_t origin,uint64_t now);   // (2.4, the shared model budget: a member's people-model room, kEventModelRoom)
 extern std::unordered_set<uint32_t> own_mission_cars;
+bool OwnTwinInReach(uint32_t player,uint32_t asked,uint64_t now);   // (mission_cars = 1: the car in reach is this game's own copy of one of the mission host's, about to be hidden for it)
 // Mission mirroring: the joiner's game runs the host's mission too (so its
 // world data, characters and cutscenes are there), but the host's game is in
 // charge: the joiner's own mission HUD, mission end and mission characters
@@ -276,6 +322,7 @@ std::vector<HudEvent> hud_out, hud_in;
 uint32_t hud_out_sequence=0;
 std::atomic<uint32_t> host_mission_hash{0};
 bool mirror_mission=false;           // game thread (joiner): this game runs the host's mission
+uint32_t mirrored_hash=0;            // ... and which: kept when its state stops coming (mirror_mission drops 3 s after the last packet, the session 6 s after), until no mission runs here
 uint64_t mirror_since=0;             // game thread (joiner): when it started (its data takes a while to load)
 thread_local int applying_remote=0;  // replaying the host's HUD / starting its mission
 std::atomic<uint32_t> hud_sent{0}, hud_applied{0}, hud_blocked{0};
@@ -510,6 +557,111 @@ bool NpcReady(uint32_t object, uint32_t index, uint32_t player, unsigned* stages
   return true;
 }
 
+// ---- Animation instances (three players and more) ----
+// Every person and player character has one (+568), from a pool of 77 (free
+// list *0x82C079E8, next +3712; 8222A0A0 takes one, 8222A278 gives it back).
+// The game makes at most 75 people beside its one player: 76. Two players'
+// characters more: 78. The one that got none had +568 = 0: the lookup of an
+// animation in its set (82226DA8: the set at *(+568)+4, that is what lies at
+// address 4) followed whatever was there round and round, for good. The first
+// real three-player mission (tss01, 2026-12-23) stopped both joiners at the
+// same moment while its scene's people were made; two players just fit.
+// So: the lookup answers "not in the set" for a set that is none (an entry of
+// the table 0x82C06D58, 12 bytes each, up to the pool's head); nobody is made
+// without an instance (82477B78 returns 0, as with 75 people); passers-by stop
+// while few are left, for the mission's people and the players; a member lets
+// its farthest copies go (WorldTrimPeople).
+constexpr int kAnimSlotsKept=12;
+int AnimSlotsFree() {
+  static uint64_t at=~0ull; static int free=77;
+  const uint64_t update=update_ticks.load();
+  if(update==at) return free;
+  at=update; free=0;
+  const uint32_t head=api->read_u32(0x82C079E8);
+  for(uint32_t r=head;r && free<160 && Readable(r+3712,8);) { ++free; r=api->read_u32(r+3712); if(r==head) break; }
+  return free;
+}
+unsigned anim_sets_refused=0, people_refused_no_slot=0, passers_refused=0, people_trimmed=0;
+WmlGuestFunction original_anim_lookup=nullptr, original_person_make=nullptr;
+void AnimLookupHook(WmlContext* c,uint8_t* b) {   // 82226DA8(set, group, state)
+  const uint32_t set=uint32_t(api->get_r(c,3));
+  if(set<0x82C06D58u || set>=0x82C079E8u) {
+    ++anim_sets_refused;
+    static bool told=false;
+    if(!told) { told=true; char line[150]; std::snprintf(line,sizeof(line),"Animation lookup without an animation set (%08X, from %08X): answered \"none\" (it looped for good)",set,uint32_t(api->get_lr(c))); ProbeLog(line); }
+    api->set_r(c,3,0xFFFFFFFFu); return;
+  }
+  original_anim_lookup(c,b);
+}
+void PersonMakeHook(WmlContext* c,uint8_t* b);   // (below, with the actors)
+// ---- Errors in the game's scripts ----
+// A script that fails (a nil index) ends its own thread on the console: the
+// engine is Lua 5.0, luaD_rawrunprotected 824F8838 sets a jump back, luaD_throw
+// 824F8690 takes it (82701790). The recompiled game has no such pair there
+// (8275B080 is an ordinary function in it): every script error stopped the
+// whole game with a bug check, no crash file, the host's most of all, whose
+// mission scripts run. So the pair is made here: a jump of this machine's own
+// beside the guest's (guest buffer = its frame + 96), the guest's registers put
+// back as they were, and what 824F8838 does after an error (the handler before
+// it back at L+80, the status at its frame + 416 returned). No unwinding: the
+// game's frames in between have nothing to clean up, co-op's counters are put
+// back by hand.
+extern thread_local int replicated_depth;
+struct ScriptJump { uint32_t buffer=0, L=0, frame=0; jmp_buf host; PPCContext regs; uint32_t player=0; int depth=0; };
+thread_local std::vector<std::unique_ptr<ScriptJump>> script_jumps;
+WmlGuestFunction original_script_run=nullptr, original_script_jump=nullptr;
+unsigned script_errors=0; bool script_catch=true;   // mod.ini script_errors = 1
+void ScriptErrorLog(uint32_t L) {
+  char text[200]="?";
+  const uint32_t top=Readable(L,12) ? api->read_u32(L+8) : 0;
+  if(Readable(top-8,8) && api->read_u32(top-8)==4) { const uint32_t s=api->read_u32(top-4)+16; unsigned i=0; for(;i+1<sizeof(text) && Readable(s+i,1);++i) { const char ch=char(api->read_u8(s+i)); if(!ch) break; text[i]=ch<32 ? ' ' : ch; } text[i]=0; }
+  static unsigned logged=0;
+  if(logged++<60) { char line[300]; std::snprintf(line,sizeof(line),"Script error (its thread ends here; it closed the game): %s",text); ProbeLog(line); }
+}
+void ScriptRunHook(WmlContext* c,uint8_t* b) {   // 824F8838(L, function, argument) -> 0, or the error's number
+  if(!script_catch) { original_script_run(c,b); return; }
+  auto& regs=*reinterpret_cast<PPCContext*>(c);
+  script_jumps.push_back(std::make_unique<ScriptJump>());
+  ScriptJump* const j=script_jumps.back().get();
+  j->L=regs.r3.u32; j->frame=regs.r1.u32-448; j->buffer=j->frame+96; j->regs=regs; j->player=api->read_u32(0x8309ABEC); j->depth=replicated_depth;
+  if(setjmp(j->host)==0) { original_script_run(c,b); script_jumps.pop_back(); return; }
+  // (from ScriptJumpHook: this jump is the last one again)
+  ScriptJump& f=*script_jumps.back();
+  auto& now=*reinterpret_cast<PPCContext*>(c);
+  now=f.regs; replicated_depth=f.depth;
+  if(api->read_u32(0x8309ABEC)!=f.player) api->write_u32(0x8309ABEC,f.player);   // (a PlayerSwap skipped)
+  const uint32_t before=api->read_u32(f.frame+80), status=api->read_u32(f.frame+416);
+  api->write_u32(f.L+80,before);
+  now.r3.u64=status ? status : 1;
+  ++script_errors; ScriptErrorLog(f.L);
+  script_jumps.pop_back();
+}
+// 824C0998(script thread, arguments) runs a thread on. After an error it sets
+// 0x8370FE67, and the script update (824BFD78) resets the whole world for it:
+// everybody back at the start, the mission gone, and in a session the game hung
+// a few seconds later. The thread that failed is over, that is enough: its
+// stack emptied (the error's text left on it would be called as a function the
+// next time, an error every frame), the flag put back.
+WmlGuestFunction original_script_thread=nullptr;
+void ScriptThreadHook(WmlContext* c,uint8_t* b) {
+  const uint32_t thread=uint32_t(api->get_r(c,3)), flag=0x8370FE67u;
+  const bool before=!script_catch || api->read_u8(flag)!=0;
+  original_script_thread(c,b);
+  if(before || !api->read_u8(flag)) return;
+  if(const uint32_t L=Readable(thread,8) ? api->read_u32(thread+4) : 0; Readable(L,24)) api->write_u32(L+8,api->read_u32(L+12));
+  api->write_u8(flag,0);
+}
+void ScriptJumpHook(WmlContext* c,uint8_t* b) {   // 82701790(guest buffer, value): never returns
+  const uint32_t buffer=uint32_t(api->get_r(c,3));
+  for(size_t i=script_jumps.size();i-->0;) if(script_jumps[i]->buffer==buffer) {
+    script_jumps.resize(i+1);
+#if defined(_WIN64)
+    reinterpret_cast<_JUMP_BUFFER*>(&script_jumps[i]->host)->Frame=0;   // (no unwinding)
+#endif
+    longjmp(script_jumps[i]->host,1);
+  }
+  original_script_jump(c,b);
+}
 uint32_t ResolveHuman(uint32_t handle) {
   if(!handle || (handle&0xffff)>=4096) return 0;
   const auto obj=api->read_u32(kObjectTable+12+(handle&0xffff)*16);
@@ -1042,8 +1194,9 @@ void CaptureLocalPose(uint32_t player) {
       last=w; ++logged;
       const uint32_t item=api->read_u32(player+3548);
       const int32_t by_item=Readable(item,12) ? WeaponIndex(api->read_u32(item+8)) : -1;
-      char line[120];
-      std::snprintf(line,sizeof(line),"Our gun in hand: weapon %d (item %08X, its +8 says %d)",w+1,item,by_item+1);
+      char line[160], name[32]="none";   // (the name: the server-1 test took a knife in the melee slot for fists)
+      if(const uint32_t info=w>=0 ? api->read_u32(kWeaponInfos)+uint32_t(w)*kWeaponInfoSize : 0; info && Readable(api->read_u32(info),16)) std::snprintf(name,sizeof(name),"%.31s",static_cast<const char*>(api->guest_pointer(api->read_u32(info))));
+      std::snprintf(line,sizeof(line),"Our gun in hand: weapon %d %s (item %08X, its +8 says %d)",w+1,name,item,by_item+1);
       ProbeLog(line);
     }
   }
@@ -1185,6 +1338,37 @@ bool own_body=true;                 // mod.ini own_body = 0 turns it off
 // base/slot size at group 3 +36/+32 (kStreamTable+648/+644). This gives it a
 // block of its own instead (82716618, as for the clothing components).
 constexpr uint32_t kGroup3Base=0x83E876B0+648, kGroup3Slot=0x83E876B0+644;
+// High memory: a runtime with more physical memory than the console's 512 MB
+// has a second block at guest C0000000 (physical 20000000 and up). Its
+// MmQueryStatistics (thunk 0x82789394) then gives highest_physical_page (+100)
+// above 0x1FFFF and that block's free 4 KB pages in system.available_pages
+// (+56). Co-op's own blocks (other players' bodies and clothing) are taken
+// there when they fit with kHighKeepMb to spare, so they cost the game's
+// 512 MB nothing: MmAllocatePhysicalMemoryEx (thunk 0x827889C4: flags 0, size,
+// protect 0x20000004 as 82716618 passes it, lowest and highest physical
+// address, alignment) with the lowest address 20000000, which only that block
+// can meet. An older runtime has no such block: HighBlock gives 0 and the
+// callers go on with 82716618.
+constexpr uint32_t kHighBase=0xC0000000u, kHighEnd=0xE0000000u, kHighKeepMb=16;
+bool high_memory=true;              // mod.ini high_memory = 0: the game's 512 MB only
+inline bool InHighMemory(uint32_t address) { return address>=kHighBase && address<kHighEnd; }
+uint32_t HighFreeMb(GuestScratch& scratch) {
+  if(!high_memory) return 0;
+  const uint32_t stats=scratch.data()+5960;
+  std::memset(api->guest_pointer(stats),0,104);
+  api->write_u32(stats,104);
+  scratch.ctx.r3.u64=stats;
+  if(!scratch.Call(0x82789394) || scratch.ctx.r3.u32!=0) return 0;
+  return api->read_u32(stats+100)>0x1FFFFu ? api->read_u32(stats+56)/256 : 0;
+}
+uint32_t HighBlock(GuestScratch& scratch,uint32_t size,uint32_t align) {
+  const uint32_t free_mb=HighFreeMb(scratch);
+  if(!size || uint64_t(size)+(uint64_t(kHighKeepMb)<<20)>(uint64_t(free_mb)<<20)) return 0;
+  scratch.ctx.r3.u64=0; scratch.ctx.r4.u64=size; scratch.ctx.r5.u64=0x20000004; scratch.ctx.r6.u64=0x20000000;
+  scratch.ctx.r7.u64=0xFFFFFFFFull; scratch.ctx.r8.u64=align;
+  const uint32_t block=scratch.Call(0x827889C4) ? scratch.ctx.r3.u32 : 0;
+  return InHighMemory(block) ? block : 0;
+}
 // The local player model's stream size (0: not found).
 uint32_t LocalBodyStreamSize(GuestScratch& scratch) {
   const uint32_t def0=LookupModel(scratch,"styletest_pc",scratch.data()+1560);
@@ -1200,6 +1384,17 @@ uint32_t LocalBodyStreamSize(GuestScratch& scratch) {
   }
   return size;
 }
+// Every loaded person's body - passers-by, this player's own, the other players' own shapes - needs one of 24 places in a
+// table of the game (0x82C06F68, 24 x 112 bytes, +65 bit 0x80 in use; 82229928 takes one as the last step of a load, eleven
+// functions look bodies up in it). None free: the load fails, the model is skipped from then on, and who waits for it waits
+// for good: two games stood so on 2026-12-23 and 24, with people_looks = 24. So the looks and the bodies share the 24: one
+// for this player, one spare, and what the looks leave for the other players' own shapes (the rest get this game's).
+extern unsigned people_looks;
+unsigned BodyRoom() {
+  const uint32_t slots=api->read_u32(0x83E876B0), looks=slots>=12 && slots<=32 ? slots : people_looks;   // (without the 1 GB memory the 12 stay, whatever is asked for)
+  return looks<=12 ? 11u : 22u-std::min<uint32_t>(looks,20u);
+}
+unsigned BodyPlacesUsed() { unsigned n=0; for(uint32_t i=0;i<24;++i) n+=(api->read_u8(0x82C06F68+i*112+65)>>7)&1; return n; }
 unsigned own_body_made_players=0;   // the players in the session when the body block was made
 bool own_body_block_failed=false;   // the block couldn't be made (no size, 82716618 refused): the shared body from then on (OwnBodyHeldOff)
 // memory_plan_12 section 2: group 3 with K load slots (mod.ini own_body_slots,
@@ -1217,6 +1412,14 @@ bool own_body_block_failed=false;   // the block couldn't be made (no size, 8271
 // had no memory: nothing loaded or asked for).
 constexpr uint32_t kGroup3=kStreamTable+3*204;
 unsigned own_body_slots=2;          // mod.ini own_body_slots (coopclothing::BodySlots)
+// (performance_review_2026-12-20, "avatar: made") mod.ini own_body_async = 1:
+// a player's own body model is only requested (8250C750, "load now"), the
+// game's streaming update loads it over the next frames, and its character is
+// made in the update it is resident (8250F3C8); 0 = as before: 8250F160 pumps
+// the loader inside "character made" until it is in (71-252 ms on the PC, up
+// to 459 ms on the Mac). Not in by the existing 8 s wait: the shared body.
+bool own_body_async=true;
+uint64_t own_body_asked_at[12]={}; unsigned own_body_polls[12]={};   // (when each slot's model was asked for across frames, the looks since)
 unsigned own_body_block_slots=0;    // the slots the block was made with (K; 11 when group 3 wasn't idle)
 coopclothing::BodyRefs own_body_refs;   // the pool indices whose StyleTest_PC_MP definition co-op references (at most the block's slots)
 coopclothing::BodyGroupState ReadBodyGroup() {
@@ -1241,11 +1444,18 @@ bool EnsurePlayerBodyStreamMemory(GuestScratch& scratch) {
   // K slots when the group is idle, else the game's 11 as before.
   const coopclothing::BodyGroupState g=ReadBodyGroup();
   const char* busy=coopclothing::BodyGroupBusy(g);
-  const unsigned k=own_body_slots<coopclothing::kBodyGroupSlots && !*busy ? own_body_slots : coopclothing::kBodyGroupSlots;
+  const unsigned k_low=own_body_slots<coopclothing::kBodyGroupSlots && !*busy ? own_body_slots : coopclothing::kBodyGroupSlots;
+  // High memory: every other player's own body (11 slots), at no cost to the game's memory.
+  const uint32_t high=HighBlock(scratch,slot*coopclothing::kBodyGroupSlots,0x10000);
+  const unsigned k=*busy ? coopclothing::kBodyGroupSlots : std::min(high ? unsigned(coopclothing::kBodyGroupSlots) : k_low,BodyRoom());
   const uint32_t total=slot*k;
-  scratch.ctx.r3.u64=total; scratch.ctx.r4.u64=0xFFFFFFFFull; scratch.ctx.r5.u64=0x10000; scratch.ctx.r6.u64=0x20000004;
-  const uint32_t block=scratch.Call(0x82716618) ? scratch.ctx.r3.u32 : 0;
+  uint32_t block=high;
+  if(!block) {
+    scratch.ctx.r3.u64=total; scratch.ctx.r4.u64=0xFFFFFFFFull; scratch.ctx.r5.u64=0x10000; scratch.ctx.r6.u64=0x20000004;
+    block=scratch.Call(0x82716618) ? scratch.ctx.r3.u32 : 0;
+  }
   char line[400];
+  if(high) { std::snprintf(line,sizeof(line),"Own body: high memory at %08X, all %u slots (%u MB free there after it)",high,k,HighFreeMb(scratch)); ProbeLog(line); }
   if(!block) {
     failed=true;
     std::snprintf(line,sizeof(line),"Own body: %.1f MB for player body streaming not available",total/1048576.0);
@@ -1292,6 +1502,198 @@ bool avatar_own_body=false;         // the other player's character has its own 
 // co-op's references on them are never released and nothing in the game
 // frees group 3's memory, so freeing it would need every such character made
 // again with the shared body and every slot unloaded first (not done).
+// ---- More animation instances (three players and more) ----
+// The two pools behind a person's animation, 77 each: the instances (3744
+// bytes, list links +3712 / +3716, free head 0x82C079E8, strung together by
+// 8222A750) and the animation players (8028 bytes, links +8016 / +8020, free
+// head 0x8283E7C8, by 826F1560). Nothing counts the instances or works out an
+// index. A player's number (+7168) grows by 77 each time it is taken, and
+// 826F0BC0 alone turns it into an address (number % 77 in the array at
+// 0x8283E7D0). So 32 more of each are strung onto the free lists, copies of a
+// free one (words that point into it moved along); the numbers of the new
+// players start at kExtraPlayerIds, which 826F0BC0's hook maps. The blocks
+// these two point at (0x82C079FC: 1650 of 720 bytes) have room for all.
+// (extra_people: as many more again. A number's remainder by 77 tells 77 players apart, so each further 77 has a range
+// of its own, 4,900,000 takings wide: three ranges below 2^31.)
+unsigned people_looks=12, car_looks=8;   // mod.ini people_looks / car_looks: see StreamGroupHook
+unsigned extra_people=0;   // mod.ini extra_people (0 to 175): people past the game's 75, see PeopleExtend
+uint32_t ExtraAnim() { return 32+extra_people; }
+constexpr uint32_t kAnimSize=3744, kAnimPlayerSize=8028, kExtraPlayerIds=77u*13000000u, kExtraPlayerRange=77u*4900000u;
+constexpr uint32_t kAnimFree=0x82C079E8u, kAnimPlayerFree=0x8283E7C8u;
+uint32_t extra_anims=0, extra_players=0;             // game thread: the blocks (0: none)
+bool extra_anims_in=false, extra_players_in=false;   // strung onto the lists (their set-up empties them)
+bool ExtraString(uint32_t block,uint32_t size,uint32_t link,uint32_t head_at) {
+  const uint32_t src=api->read_u32(head_at);
+  if(!src || !Readable(src,size)) return false;
+  for(uint32_t n=0;n<ExtraAnim();++n) {
+    const uint32_t at=block+n*size;
+    for(uint32_t i=0;i<size;i+=4) { const uint32_t w=api->read_u32(src+i); api->write_u32(at+i,w>=src && w<src+size ? w-src+at : w); }
+    if(size==kAnimPlayerSize) api->write_u32(at+7168,kExtraPlayerIds+n/77*kExtraPlayerRange+n%77);
+    const uint32_t head=api->read_u32(head_at), last=api->read_u32(head+link+4);   // (at the end: the game's own go first)
+    api->write_u32(at+link,head); api->write_u32(at+link+4,last);
+    api->write_u32(last+link,at); api->write_u32(head+link+4,at);
+  }
+  return true;
+}
+void AnimSlotsExtend(GuestScratch& scratch) {   // (in a session, every update: nothing to do once they are in)
+  static bool failed=false;
+  if(failed || (extra_anims_in && extra_players_in)) return;
+  if(!extra_anims) {
+    const uint32_t total=ExtraAnim()*(kAnimSize+kAnimPlayerSize)+32;
+    uint32_t block=HighBlock(scratch,total,0x1000);
+    const bool high=block!=0;
+    if(!block) { scratch.ctx.r3.u64=total; scratch.ctx.r4.u64=0xFFFFFFFFull; scratch.ctx.r5.u64=0x1000; scratch.ctx.r6.u64=0x20000004; block=scratch.Call(0x82716618) ? scratch.ctx.r3.u32 : 0; }
+    char line[200]; std::snprintf(line,sizeof(line),block ? "Animation instances: %u more of each kind at %08X (%u KB, %s memory): 77 were one too few for 75 people and three players" : "Animation instances: no memory for %u more",ExtraAnim(),block,total/1024,high ? "high" : "the game's"); ProbeLog(line);
+    if(!block) { failed=true; return; }
+    extra_anims=block; extra_players=(block+ExtraAnim()*kAnimSize+15)&~15u;
+  }
+  if(!extra_anims_in) extra_anims_in=ExtraString(extra_anims,kAnimSize,3712,kAnimFree);
+  if(!extra_players_in) extra_players_in=ExtraString(extra_players,kAnimPlayerSize,8016,kAnimPlayerFree);
+}
+WmlGuestFunction original_anim_player=nullptr, original_anims_setup=nullptr, original_players_setup=nullptr;
+void AnimPlayerHook(WmlContext* c,uint8_t* b) {   // 826F0BC0(number) -> the animation player
+  const uint32_t id=uint32_t(api->get_r(c,3));
+  if(id>=kExtraPlayerIds && id<0x80000000u && extra_players) { const uint32_t n=(id-kExtraPlayerIds)/kExtraPlayerRange*77+(id-kExtraPlayerIds)%77; api->set_r(c,3,n<ExtraAnim() ? extra_players+n*kAnimPlayerSize : 0); return; }
+  original_anim_player(c,b);
+}
+void AnimsSetupHook(WmlContext* c,uint8_t* b) { original_anims_setup(c,b); extra_anims_in=false; }       // 8222A750
+void PlayersSetupHook(WmlContext* c,uint8_t* b) { original_players_setup(c,b); extra_players_in=false; }   // 826F1560
+// ---- More looks at once (mod.ini people_looks, car_looks) ----
+// 8250C3D0(group, memory, bytes a slot, slots, requests, levels) makes the six stream groups as the game starts, every list
+// for the count it is given: people's models 12 slots of 3.4 MB, cars' 8 of 2.5 MB. Whoever's model has no slot is there but
+// unseen, and another game's person whose model has none here is not made at all: nearly everybody missing on a member's
+// screen (682 of 751, test of 2026-12-23: a member has 10 of its 12 for the host's people). With the 1 GB runtime the two
+// get more slots, their memory from the second block; without it, or without room there, the game's own numbers stay.
+constexpr uint32_t kGameLooks=12, kGameCarLooks=8;
+WmlGuestFunction original_stream_group=nullptr;
+void StreamGroupHook(WmlContext* c,uint8_t* b) {
+  const uint32_t group=uint32_t(api->get_r(c,3)), index=(group-0x83E876B0u)/204;
+  const uint32_t want=index==0 ? people_looks : index==1 ? car_looks : 0, size=uint32_t(api->get_r(c,5)), have=uint32_t(api->get_r(c,6));
+  if(want>have && size && size<0x1000000u && have==(index ? kGameCarLooks : kGameLooks)) {
+    uint32_t block=0;
+    { GuestScratch scratch(c); block=HighBlock(scratch,size*want,0x10000); }
+    char line[180]; std::snprintf(line,sizeof(line),block ? "Looks: %s get %u slots instead of %u, %.0f MB at %08X (high memory)" : "Looks: %s: no room for %u slots, the game's %u stay (%.0f MB asked, %08X)",index ? "cars" : "people",want,have,double(size)*want/1048576.0,block);
+    ProbeLog(line);
+    if(block) { api->set_r(c,4,block); api->set_r(c,6,want); api->set_r(c,7,std::max(uint32_t(api->get_r(c,7)),want*4)); }
+  }
+  original_stream_group(c,b);
+}
+// The people's slots are shared out over 14 levels by the table 0x827ACFFC, written anew by 8241BE28 for a sum of 12: the
+// rest goes to level 0, where the population and the other games' people ask. (A second time the sum is right already.)
+void SpreadLooks() {
+  const uint32_t slots=api->read_u32(0x83E876B0u);
+  if(slots<=kGameLooks || slots>64) return;
+  uint32_t sum=0; for(uint32_t i=0;i<14;++i) sum+=api->read_u32(0x827ACFFCu+i*4);
+  if(sum<slots) api->write_u32(0x827ACFFCu,api->read_u32(0x827ACFFCu)+slots-sum);
+}
+// Put on by 8250F780(group, table, 14). With a smaller sum the balancer takes the slots no level is owed off every list, for
+// good (12 of 24 lay idle while ten looks waited): made whole in front of every use, not only after the rebuild.
+WmlGuestFunction original_level_slots=nullptr;
+// 8241CA80 copies the same table, and the cars' number (0x827AD034), straight into the groups on every world update.
+WmlGuestFunction original_table_copy=nullptr;
+void TableCopyHook(WmlContext* c,uint8_t* b) {
+  SpreadLooks();
+  if(const uint32_t cars=api->read_u32(0x83E876B0u+204); cars>kGameCarLooks && cars<=64 && api->read_u32(0x827AD034u)<cars) api->write_u32(0x827AD034u,cars);
+  original_table_copy(c,b);
+}
+void LevelSlotsHook(WmlContext* c,uint8_t* b) { if(uint32_t(api->get_r(c,3))==0 && uint32_t(api->get_r(c,4))==0x827ACFFCu) SpreadLooks(); original_level_slots(c,b); }
+// ---- More than 75 people (mod.ini extra_people, experimental) ----
+// The people are 75 blocks of 4256 bytes on a free list (head 0x8309ABA8, links +3592 / +3596, strung by 82478E68), and
+// each takes a numbered slot of a budget per kind (0x83AA2D10: +0 uses, +4 free list, +8 free, +12 + kind * 8 list and
+// count; 28 bytes a slot at 0x83096A48: +0 / +4 links, +8 number, +12 handle, +16 kind). A slot's number is its place in
+// that array in 8 bits, so 250 is as far as it goes. More of both are strung onto the lists; the three functions that
+// work with the number (82400968 gives one, 82400B48 notes the handle, 82400C20 gives it back) learn the new places.
+constexpr uint32_t kPeopleFree=0x8309ABA8u, kPersonSize=4256, kBudget=0x83AA2D10u, kBudgetSlots=0x83096A48u;
+uint32_t extra_people_at=0, extra_slots_at=0; bool extra_people_in=false, extra_slots_in=false;
+void PeopleString(uint32_t at,uint32_t next,uint32_t prev,uint32_t head_at) {
+  const uint32_t head=api->read_u32(head_at);
+  if(!head) { api->write_u32(at+next,at); api->write_u32(at+prev,at); api->write_u32(head_at,at); return; }
+  const uint32_t last=api->read_u32(head+prev);
+  api->write_u32(at+next,head); api->write_u32(at+prev,last); api->write_u32(last+next,at); api->write_u32(head+prev,at);
+}
+void PeopleExtend(GuestScratch& scratch) {
+  static bool failed=false;
+  if(!extra_people || failed || (extra_people_in && extra_slots_in)) return;
+  if(!extra_people_at) {
+    const uint32_t total=extra_people*(kPersonSize+28)+32, block=HighBlock(scratch,total,0x1000);
+    char line[160]; std::snprintf(line,sizeof(line),block ? "People: %u more than the game's 75 at %08X (%u KB, high memory)" : "People: no memory for %u more (%08X, %u KB): 75 stay",extra_people,block,total/1024); ProbeLog(line);
+    if(!block) { failed=true; return; }
+    extra_people_at=block; extra_slots_at=(block+extra_people*kPersonSize+15)&~15u;
+  }
+  if(!extra_people_in) {
+    for(uint32_t n=0;n<extra_people;++n) {
+      const uint32_t at=extra_people_at+n*kPersonSize;
+      for(uint32_t i=0;i<kPersonSize;i+=4) api->write_u32(at+i,0);
+      scratch.ctx.r3.u64=at; scratch.Call(0x82476D30);   // (its constructor, as 82778D38 runs it for the 75)
+      PeopleString(at,3592,3596,kPeopleFree);
+    }
+    extra_people_in=true;
+  }
+  if(!extra_slots_in) {
+    for(uint32_t n=0;n<extra_people;++n) {
+      const uint32_t at=extra_slots_at+n*28;
+      for(uint32_t i=0;i<28;i+=4) api->write_u32(at+i,0);
+      PeopleString(at,0,4,kBudget+4);
+    }
+    api->write_u32(kBudget+8,api->read_u32(kBudget+8)+extra_people);
+    extra_slots_in=true;
+  }
+}
+WmlGuestFunction original_slot_take=nullptr, original_slot_note=nullptr, original_slot_free=nullptr, original_slot_room=nullptr, original_people_setup=nullptr, original_slots_setup=nullptr;
+// The caps are 75 for the kinds that may take all (0, 3 and 7): while one of those is asked for, its count is written down by
+// the extra people.
+uint32_t ExtraPeople() { return extra_people_in && extra_slots_in ? extra_people : 0; }   // (0 before the memory for them is there)
+struct KindCount { uint32_t at=0; KindCount(uint32_t type,uint32_t kind) { if(extra_slots_in && type==0 && (kind==0 || kind==3 || kind==7)) { at=kBudget+(kind+2)*8; api->write_u32(at,api->read_u32(at)-extra_people); } } ~KindCount() { if(at) api->write_u32(at,api->read_u32(at)+extra_people); } };
+void SlotTakeHook(WmlContext* c,uint8_t* b) {   // 82400968(type, kind, urgent) -> the slot's number, -1 none
+  const uint32_t type=uint32_t(api->get_r(c,3)), kind=uint32_t(api->get_r(c,4)), uses=api->read_u32(kBudget);
+  { KindCount k(type,kind); original_slot_take(c,b); }
+  const uint32_t got=uint32_t(api->get_r(c,3));
+  if(type || !extra_slots_in || got==0xFFFFFFFFu) return;
+  for(uint32_t n=0;n<extra_people;++n) if(const uint32_t at=extra_slots_at+n*28; api->read_u32(at+8)==got && !api->read_u32(at+12)) {   // (its place in the game's array worked out for one outside it)
+    const uint32_t id=(uses<<9)|(75+n);
+    api->write_u32(at+8,id); api->set_r(c,3,id); return;
+  }
+}
+uint32_t ExtraSlot(uint32_t id) {
+  if(!extra_slots_in || (id&0x100) || (id&0xFF)<75 || (id&0xFF)>=75+extra_people || id==0xFFFFFFFFu) return 0;
+  const uint32_t at=extra_slots_at+((id&0xFF)-75)*28;
+  return (api->read_u32(at+8)>>9)==(id>>9) ? at : 1;   // (1: given back meanwhile)
+}
+void SlotNoteHook(WmlContext* c,uint8_t* b) {   // 82400B48(number, handle)
+  const uint32_t at=ExtraSlot(uint32_t(api->get_r(c,3))), handle=uint32_t(api->get_r(c,4));
+  if(!at) { original_slot_note(c,b); return; }
+  if(at==1) return;
+  api->write_u32(at+12,handle);
+  if(const uint32_t h=ResolveHuman(handle); h && api->read_u32(h+224)==2) api->write_u32(h+4216,api->read_u32(at+16));
+}
+void SlotFreeHook(WmlContext* c,uint8_t* b) {   // 82400C20(number)
+  const uint32_t at=ExtraSlot(uint32_t(api->get_r(c,3)));
+  if(!at) { original_slot_free(c,b); return; }
+  if(at==1) return;
+  GuestScratch scratch(c);
+  scratch.ctx.r3.u64=at; scratch.ctx.r4.u64=0; scratch.ctx.r5.u64=api->read_u32(at+16); scratch.Call(0x823FF968);
+}
+void SlotRoomHook(WmlContext* c,uint8_t* b) { KindCount k(uint32_t(api->get_r(c,3)),uint32_t(api->get_r(c,4))); original_slot_room(c,b); }   // 82400CE8
+// The population 8240FBB0 works out how many passers-by to put on the street from "75 less the people there"; past 75 that
+// came out as millions, and 8240E538(count, ...) tried them one by one (freeze, 2026-12-23: 3.5 million done after 8 s).
+// The game itself never keeps more than 26.
+WmlGuestFunction original_place_people=nullptr;
+void PlacePeopleHook(WmlContext* c,uint8_t* b) {
+  if(const int32_t n=int32_t(api->get_r(c,3)); n>26) {
+    static unsigned logged=0;
+    if(logged++<5) { char line[120]; std::snprintf(line,sizeof(line),"Population: %d passers-by asked for at once with %u people there: 26 at most",n,api->read_u32(0x8309ABACu)); ProbeLog(line); }
+    api->set_r(c,3,26);
+  }
+  original_place_people(c,b);
+}
+// The two that work with "75 less the people there" (8240FBB0 the population, 8240F810 who goes when it is full) read a
+// count that leaves the room there really is.
+struct RoomCount { uint32_t off=0; RoomCount() { const uint32_t n=api->read_u32(0x8309ABACu); off=std::min(n,ExtraPeople()); if(off) api->write_u32(0x8309ABACu,n-off); } ~RoomCount() { if(off) api->write_u32(0x8309ABACu,api->read_u32(0x8309ABACu)+off); } };
+WmlGuestFunction original_population=nullptr, original_make_way=nullptr;
+void PopulationHook(WmlContext* c,uint8_t* b) { RoomCount room; original_population(c,b); }
+void MakeWayHook(WmlContext* c,uint8_t* b) { if(ExtraPeople() && !api->read_u32(0x8309ABACu)) { original_make_way(c,b); return; } RoomCount room; original_make_way(c,b); }
+void PeopleSetupHook(WmlContext* c,uint8_t* b) { original_people_setup(c,b); extra_people_in=false; }   // 82478E68
+void SlotsSetupHook(WmlContext* c,uint8_t* b) { original_slots_setup(c,b); extra_slots_in=false; }       // 82400870
 unsigned own_body_max=0;            // mod.ini own_body_max (0 = no limit; the default since own_body_slots keeps the block small)
 bool own_body_off=false;            // this session: past own_body_max players before the block was made
 uint64_t own_body_asked=0;          // this session: the first character that asked for its own body
@@ -1331,6 +1733,17 @@ void OwnBodySessionStart() { own_body_off=false; own_body_asked=0; own_body_kept
 // The characters made now get the shared body without waiting for their own
 // (off past own_body_max, or the block failed: review_memfair M5).
 bool OwnBodyHeldOff() { return (own_body_off || own_body_block_failed) && !api->read_u32(kGroup3Base); }
+// (performance_review_2026-12-20 #3) A Perf part for code above the Perf
+// sections (SectionTimer, further down): the same timing by name, so the
+// clothing steps' guest calls (the wear 8248DE28, the plan, the memory query,
+// the colours; a character made: its own body's pump, the respawn) show in "Perf parts" and in the worst update's text.
+void* PerfPartBegin(const char* name,void*& outer);
+void PerfPartEnd(void* part,void* outer,const LARGE_INTEGER& at);
+struct PerfPart {
+  void* outer=nullptr; void* s; LARGE_INTEGER at;   // (outer first: PerfPartBegin sets it)
+  explicit PerfPart(const char* name) : s(PerfPartBegin(name,outer)) { QueryPerformanceCounter(&at); }
+  ~PerfPart() { PerfPartEnd(s,outer,at); }
+};
 uint32_t OwnBodyDefinition(GuestScratch& scratch,uint32_t slot,bool request) {
   if(!own_body || slot<1 || slot>11) return 0;
   char name[32];
@@ -1345,7 +1758,16 @@ uint32_t OwnBodyDefinition(GuestScratch& scratch,uint32_t slot,bool request) {
   // Loaded = in the group's resident list (8250F3C8, as the game checks).
   auto loaded=[&]() { scratch.ctx.r3.u64=id; return scratch.Call(0x8250F3C8) && (scratch.ctx.r3.u32&0xFF)!=0; };
   const bool held=(own_body_refs.held>>slot&1)!=0;
-  if(loaded() && (held || !request)) return def;   // (loaded but not held: a cached model of a released reference, which the pass may reuse: taken again below)
+  if(own_body_asked_at[slot] && held) ++own_body_polls[slot];
+  if(loaded() && (held || !request)) {   // (loaded but not held: a cached model of a released reference, which the pass may reuse: taken again below)
+    if(own_body_asked_at[slot] && held) {
+      char line[220];
+      std::snprintf(line,sizeof(line),"Own body: %s in across frames %.2f s after it was asked for (%u looks; no pump: mod.ini own_body_async = 1)",name,(MonoMs()-own_body_asked_at[slot])/1000.0,own_body_polls[slot]);
+      ProbeLog(line);
+      own_body_asked_at[slot]=0;
+    }
+    return def;
+  }
   static uint32_t dumped=0;
   static uint64_t last_try[12]={};
   const uint64_t now=MonoMs();
@@ -1377,9 +1799,30 @@ uint32_t OwnBodyDefinition(GuestScratch& scratch,uint32_t slot,bool request) {
       scratch.ctx.r5.u64=5; scratch.ctx.r6.u64=0; scratch.ctx.r7.u64=1;
       scratch.Call(0x8250C750);
     }
+    // (own_body_async) The request above carries the "load now" flag and
+    // marks the group dirty: the game's streaming update (8250F098 ->
+    // 8250C620) loads it over the next frames. No pump here; the caller looks
+    // again each update (UpdateAvatar) and makes the character once it is in.
+    if(own_body_async) {
+      if(first || !own_body_asked_at[slot]) {
+        own_body_asked_at[slot]=now; own_body_polls[slot]=0;
+        char line[260];
+        std::snprintf(line,sizeof(line),"Own body: %s (definition %08X, stream %08X) asked for, loading across frames (no pump; its character is made once it is in, 8 s at most, else the shared body)",name,def,id);
+        ProbeLog(line);
+      }
+      if(loaded()) {
+        char line[220];
+        std::snprintf(line,sizeof(line),"Own body: %s in across frames %.2f s after it was asked for (%u looks; no pump: mod.ini own_body_async = 1)",name,(now-own_body_asked_at[slot])/1000.0,own_body_polls[slot]);
+        ProbeLog(line);
+        own_body_asked_at[slot]=0;
+        return def;
+      }
+      return 0;
+    }
     // Load it now (8250F160 pumps the loader until it is in; returns false
     // at once when it can't be scheduled).
     scratch.ctx.r3.u64=id; scratch.ctx.r4.u64=5; scratch.ctx.r5.u64=0;
+    PerfPart perf("avatar: own body pump (8250F160)");
     const bool ok=scratch.Call(0x8250F160) && (scratch.ctx.r3.u32&0xFF)!=0;
     char info[160];
     StreamState(id,info,sizeof(info));
@@ -1427,7 +1870,18 @@ uint32_t SpawnPlayerObject(GuestScratch& scratch,uint32_t player,uint32_t pos,ui
   api->write_u32(obj+2324,0);
   api->write_u32(obj+3548,0);  // no equipped item from an earlier character (1.70)
   scratch.ctx.r3.u64=obj; scratch.ctx.r4.u64=0;
-  scratch.Call(0x82435228);
+  { PerfPart perf("avatar: object reset (82435228)"); scratch.Call(0x82435228); }
+  // The respawn below (8247E248 -> 8247BA28, 8247C0EC) waits for this model without any limit. A character made over and
+  // over (13 times in 35 s, LC04) had lost it again here once, and the game stood for good (the Mac, 2026-12-23): the
+  // shared one then, its own at the next making.
+  if(own_def) {
+    scratch.ctx.r3.u64=api->read_u32(own_def+608);
+    if(!(scratch.Call(0x8250F3C8) && (scratch.ctx.r3.u32&0xFF)!=0)) {
+      api->write_u32(table+index*8,api->read_u32(table+local_index*8)); api->write_u32(table+index*8+4,api->read_u32(table+local_index*8+4));
+      last_spawn_own_body=false;
+      std::snprintf(line,sizeof(line),"%s: its own body model is gone again after the reset: made with the shared one",tag); ProbeLog(line);
+    }
+  }
   api->write_u32(obj+2320,0);
   api->write_u8(obj+3593,api->read_u8(obj+3593)&0x7F);
   api->write_u32(obj+3704,0); api->write_u32(obj+3700,0xFFFFFFFF);
@@ -1446,7 +1900,8 @@ uint32_t SpawnPlayerObject(GuestScratch& scratch,uint32_t player,uint32_t pos,ui
   for(uint32_t i=0;i<queued*4;++i) queue[i]=api->read_u32(0x838F9348+i*4);
   if(queued) { static unsigned logged=0; if(logged++<10) { std::snprintf(line,sizeof(line),"%s: player object made with %u crimes of this player queued (8247BA28 -> 821D2D38 empties the queue): put back",tag,queued); ProbeLog(line); } }
   scratch.ctx.r3.u64=obj;
-  const bool made=scratch.Call(0x8247E248);
+  bool made;
+  { PerfPart perf("avatar: respawn (8247E248)"); made=scratch.Call(0x8247E248); }   // (the Mac's 459 ms "character made" of a shared-body character was here or in 8243E6F8: performance_review_2026-12-20)
   if(queued) {
     for(uint32_t i=0;i<queued*4;++i) api->write_u32(0x838F9348+i*4,queue[i]);
     api->write_u32(0x82B2BA6C,queued);
@@ -1454,7 +1909,7 @@ uint32_t SpawnPlayerObject(GuestScratch& scratch,uint32_t player,uint32_t pos,ui
   if(!made) { ProbeLog("Player object: respawn call failed"); return 0; }
   for(unsigned i=0;i<9;++i) api->write_f32(obj+32+i*4,api->read_f32(matrix+i*4));
   scratch.ctx.r3.u64=obj; scratch.ctx.r4.u64=pos; scratch.ctx.r5.u64=0; scratch.ctx.r6.u64=~0ull;
-  scratch.Call(0x8243E6F8);
+  { PerfPart perf("avatar: placed (8243E6F8)"); scratch.Call(0x8243E6F8); }
   std::snprintf(line,sizeof(line),"%s: player slot %u object %08X handle %08X customization %08X",
                 tag,index,obj,api->read_u32(obj+68),api->read_u32(obj+4484));
   ProbeLog(line);
@@ -1505,8 +1960,11 @@ void EnsureComponents(GuestScratch& scratch,uint32_t slot) {
     if(api->read_u32(cat+8) && size && size<=0x800000) total+=(size+4095)&~4095u;
   }
   // 82716618(size, max address -1, 64 KB alignment, 0x20000004) as in 82184260.
-  scratch.ctx.r3.u64=total; scratch.ctx.r4.u64=0xFFFFFFFFull; scratch.ctx.r5.u64=0x10000; scratch.ctx.r6.u64=0x20000004;
-  const uint32_t block=(total && scratch.Call(0x82716618)) ? scratch.ctx.r3.u32 : 0;
+  uint32_t block=HighBlock(scratch,total,0x10000);
+  if(!block) {
+    scratch.ctx.r3.u64=total; scratch.ctx.r4.u64=0xFFFFFFFFull; scratch.ctx.r5.u64=0x10000; scratch.ctx.r6.u64=0x20000004;
+    block=(total && scratch.Call(0x82716618)) ? scratch.ctx.r3.u32 : 0;
+  }
   if(!block) {
     char line[120]; std::snprintf(line,sizeof(line),"Clothing memory: %.1f MB block not available; the other player can't be dressed",total/1048576.0);
     ProbeLog(line); return;
@@ -1617,6 +2075,7 @@ unsigned ReadExtras(GuestScratch& scratch,uint32_t human,uint8_t* out) {
 bool ApplyExtras(GuestScratch& scratch,uint32_t human,const uint8_t* bytes,unsigned length,bool rebuild=true) {
   const uint32_t custom=api->read_u32(human+4484);
   if(!Readable(custom,12) || api->read_u32(custom+8)>=12 || !length || length>40 || (length&7)) return false;
+  PerfPart perf("clothing: colours (ApplyExtras)");
   const uint32_t buffer=scratch.data()+1624;
   std::memcpy(api->guest_pointer(buffer),bytes,length);
   scratch.ctx.r3.u64=custom; scratch.ctx.r4.u64=buffer; scratch.ctx.r5.u64=length;
@@ -1721,6 +2180,43 @@ uint64_t clothing_next_pool=0;   // (review_overnight M4) the next change the po
 bool clothing_base_pressure=false;
 unsigned clothing_takes=0, clothing_takes_window=0;
 unsigned clothing_dressings_window=0, clothing_held_back_window=0;
+// Torso and legs first (mod.ini clothing_core_first; clothing.h Essential,
+// research notes/server/clothing_at_the_cap.md): a player here lacks its top
+// or its trousers (a first dressing then puts on only those), the times a
+// player was taken down to its own for it, and the tops / trousers put on in
+// another wear option than sent because the game would have left the sent one
+// off (mod.ini clothing_wear_fallback, ClothingWearFallback).
+bool clothing_core_first=true, clothing_wear_fallback=true, clothing_core_pressure=false;
+unsigned clothing_core_takes=0, clothing_wear_fixed=0;
+// Round 2 (clothing_at_the_cap.md "Round 2"). The items of any category the
+// game left off as sent and that went on in another wear option afterwards
+// (ClothingWearRetry); the items put on by their cut id, not the sent index
+// (mod.ini clothing_cut_ids; clothing.h PutCuts: this player's ids, sent in
+// the worn message's unused bytes); the updates a shown character stood with
+// no top or no trousers loaded while its plan had one (clothing.h BareNow:
+// all, since the last Clothing line, and the spells of them), the dressings
+// that still took everything off, and the first dressings kept hidden until
+// their top and trousers were on (mod.ini clothing_hide_bare).
+bool clothing_cut_ids=true, clothing_hide_bare=true;
+// performance_review_2026-12-20 #1: a first dressing queued over several
+// updates like any other, its character hidden until its torso and legs are
+// on (mod.ini first_dressing_queued; 0 = as before: one update waits for every
+// item to load, 92-99 ms typical, up to 461 ms). Counted for the Clothing line.
+bool first_dressing_queued=true;
+unsigned clothing_first_done=0; double clothing_first_s=0, clothing_first_max_s=0, clothing_first_step_ms=0;
+// #6: beyond this many metres the small extras go off whatever the memory
+// (clothing.h DetailFar; mod.ini clothing_detail_m, 0 = never), changes counted.
+float clothing_detail_m=40.0f;
+unsigned clothing_detail_changes=0;
+// #5: what nobody uses goes back mid-session once nobody was dressed for this
+// long (mod.ini clothing_idle_give_back_s, 0 = only in memory low and after
+// the session, as before); components given back so.
+uint64_t clothing_idle_give_back_ms=120000;
+unsigned clothing_idle_given=0;
+unsigned clothing_wear_retried=0, clothing_wear_stuck=0, clothing_cut_mapped=0, clothing_full_again=0, clothing_hidden_bare=0;
+unsigned clothing_bare_updates=0, clothing_bare_window=0, clothing_bare_spells=0, clothing_bare_undressed=0;   // (undressed: of the updates, those before a first dressing; the merged test)
+unsigned clothing_lost_put_back=0;   // lost pieces put back by difference, the rest left on (the clothes check, clothing.h PutBackLost)
+std::vector<uint16_t> local_worn_cuts;   // local_worn's (cut id, variant id) pairs; guarded by pose_mutex
 
 // Free physical memory in MB: MmQueryStatistics (import thunk 0x82789394,
 // a 104-byte result whose size field is set first; rexglue fills
@@ -1735,7 +2231,7 @@ uint32_t PhysicalFreeMb(GuestScratch& scratch) {
   // (Noted with co-op's arenas counted as free, so arenas made after a low
   // reading count against it: review_clothing12 H3. The body block comes before
   // the first reading, at the first character with its own body.)
-  clothing_low.Note(MonoMs(),clothing_free_mb+coopclothing::ArenasMb(coopclothing::ArenasBytes(clothing_arenas)));
+  clothing_low.Note(MonoMs(),clothing_free_mb+coopclothing::ArenasMb(coopclothing::LowArenasBytes(clothing_arenas)));
   return clothing_free_mb;
 }
 // The game's name of a clothing category (54 pointers at 0x827ACBD8, the names 82489138 looks the xtbl's up in).
@@ -1749,6 +2245,22 @@ std::string ClothingCategoryList(uint64_t bits) {
   for(int c=0;c<coopclothing::kCategories;++c) if(bits&coopclothing::Bit(c)) s+=(s.empty()?"":", ")+ClothingCategoryName(c);
   return s.empty() ? "none" : s;
 }
+// (performance_review_2026-12-20 #6) The small extras' categories (clothing.h
+// SmallExtra, by the game's names: the exe's table, read once); none with
+// mod.ini clothing_detail_m = 0.
+uint64_t ClothingDetailMask() {
+  static uint64_t mask=0; static bool read=false;
+  if(clothing_detail_m<=0) return 0;
+  if(!read) {
+    read=true;
+    for(int c=0;c<coopclothing::kCategories;++c) if(coopclothing::SmallExtra(ClothingCategoryName(c).c_str())) mask|=coopclothing::Bit(c);
+    ProbeLog(("Clothing: small extras left off beyond "+std::to_string(int(clothing_detail_m))+" m (back within "+std::to_string(int(std::max(0.0f,clothing_detail_m-coopclothing::kDetailHysteresisM)))+
+              " m; mod.ini clothing_detail_m): "+ClothingCategoryList(mask)).c_str());
+  }
+  return mask;
+}
+// The small extras a plan leaves off for this player now.
+uint64_t ClothingDetailOff(bool detail_far) { return detail_far ? ClothingDetailMask() : 0; }
 // A category's ring: its components, and those in use (+132 0x10 / 0x40, as 8248D5F0 tests them).
 void ClothingRing(int c,unsigned& count,unsigned& in_use) {
   count=in_use=0;
@@ -1795,6 +2307,73 @@ uint64_t ClothingNodeCategories(uint32_t custom,uint16_t* nodes) {
   }
   return bits;
 }
+// The categories a record has a loaded piece in (a node's component with
+// +132 0x80: 8248AD88 sets 0x90 when the load is done; 0x10 alone is a piece
+// still loading, which shows nothing yet).
+uint64_t ClothingLoaded(uint32_t custom) {
+  if(!Readable(custom,12)) return 0;
+  uint64_t bits=0;
+  const uint32_t head=api->read_u32(custom);
+  uint32_t node=head;
+  for(unsigned n=0;node && n<64 && Readable(node,24);++n) {
+    const uint32_t item=api->read_u32(node), comp=api->read_u32(node+12);
+    const uint32_t c=Readable(item,36) ? api->read_u32(item+32) : 99;
+    if(c<uint32_t(coopclothing::kCategories) && comp && Readable(comp,144) && (api->read_u8(comp+132)&0x80) && api->read_u32(comp+12)) bits|=coopclothing::Bit(int(c));
+    node=api->read_u32(node+16);
+    if(node==head) break;
+  }
+  return bits;
+}
+// The categories of a record's nodes whose piece is gone (no component, or one
+// the game handed to someone else: the clothes check's test).
+uint64_t ClothingLostCategories(uint32_t custom) {
+  if(!Readable(custom,12)) return 0;
+  uint64_t bits=0;
+  const uint32_t head=api->read_u32(custom);
+  uint32_t node=head;
+  for(unsigned n=0;node && n<64 && Readable(node,24);++n) {
+    const uint32_t item=api->read_u32(node), comp=api->read_u32(node+12);
+    const uint32_t c=Readable(item,36) ? api->read_u32(item+32) : 99;
+    if(item && c<uint32_t(coopclothing::kCategories) && (!comp || (Readable(comp,144) && (!(api->read_u8(comp+132)&0x50) || !api->read_u32(comp+12))))) bits|=coopclothing::Bit(int(c));
+    node=api->read_u32(node+16);
+    if(node==head) break;
+  }
+  return bits;
+}
+// Is this piece on the record and loaded (its node's component +132 0x80)?
+bool ClothingPieceLoaded(uint32_t custom,uint32_t piece) {
+  if(!Readable(custom,12) || !piece) return false;
+  const uint32_t head=api->read_u32(custom);
+  uint32_t node=head;
+  for(unsigned n=0;node && n<64 && Readable(node,24);++n) {
+    const uint32_t comp=api->read_u32(node+12);
+    if(api->read_u32(node)==piece && comp && Readable(comp,144) && (api->read_u8(comp+132)&0x80) && api->read_u32(comp+12)) return true;
+    node=api->read_u32(node+16);
+    if(node==head) break;
+  }
+  return false;
+}
+// Is another piece of this piece's category on the record and loaded (the one that replaces it)?
+bool ClothingReplacementLoaded(uint32_t custom,uint32_t piece) {
+  if(!Readable(custom,12) || !Readable(piece,36)) return false;
+  const uint32_t c=api->read_u32(piece+32), head=api->read_u32(custom);
+  uint32_t node=head;
+  for(unsigned n=0;node && n<64 && Readable(node,24);++n) {
+    const uint32_t item=api->read_u32(node), comp=api->read_u32(node+12);
+    if(item!=piece && Readable(item,36) && api->read_u32(item+32)==c && comp && Readable(comp,144) && (api->read_u8(comp+132)&0x80) && api->read_u32(comp+12)) return true;
+    node=api->read_u32(node+16);
+    if(node==head) break;
+  }
+  return false;
+}
+// Clothing still on its way for a record's slot: a piece loading (0x830B71D4:
+// any slot's), or an add asked for in this slot whose load isn't done (the
+// count at 0x830B1230 + slot x 656 + 648: 82489518 counts an add up and its
+// load-done or cancel down).
+bool ClothingSlotLoading(uint32_t custom) {
+  const uint32_t slot=Readable(custom,12) ? api->read_u32(custom+8) : 99;
+  return api->read_u32(0x830B71D4)!=0 || (slot<12 && int32_t(api->read_u32(0x830B1230+slot*656+648))>0);
+}
 void ClothingStart() {
   if(clothing_started) return;
   clothing_started=true;
@@ -1807,9 +2386,18 @@ void ClothingStart() {
 // memory would drop below the floor.
 bool ClothingNewArena(GuestScratch& scratch,uint32_t bytes) {
   if(clothing_arena_refused) return false;
-  const uint32_t size=coopclothing::ArenaBytesFor(bytes), free_mb=PhysicalFreeMb(scratch), low_mb=clothing_low.Low(MonoMs());
+  const uint32_t size=coopclothing::ArenaBytesFor(bytes);
   char line[200];
-  if(!coopclothing::ArenaAllowed(free_mb,size,coopclothing::ArenasBytes(clothing_arenas),low_mb)) {
+  // High memory (HighBlock): the floors below are about the game's 512 MB, which this doesn't touch.
+  if(const uint32_t high=HighBlock(scratch,size,coopclothing::kArenaAlign)) {
+    clothing_arenas.push_back({high,0,size});
+    ++clothing_epoch;
+    static unsigned logged=0;
+    if(logged++<50) { std::snprintf(line,sizeof(line),"Clothing pool: arena %zu at %08X (%u KB) in high memory, %u MB free there after it",clothing_arenas.size(),high,size/1024,HighFreeMb(scratch)); ProbeLog(line); }
+    return true;
+  }
+  const uint32_t free_mb=PhysicalFreeMb(scratch), low_mb=clothing_low.Low(MonoMs());
+  if(!coopclothing::ArenaAllowed(free_mb,size,coopclothing::LowArenasBytes(clothing_arenas),low_mb)) {
     clothing_arena_refused=true; ++clothing_refusals; ++clothing_refusals_window; clothing_refused_at=MonoMs();
     static unsigned logged=0;
     if(logged++<10) {
@@ -2016,6 +2604,166 @@ std::vector<coopclothing::RecordNode> RecordNodes(uint32_t custom) {
   return out;
 }
 
+// The item table's entry of a worn item's id (0: not there; the game takes it
+// from the key's list then, WornItemPieceUncached).
+uint32_t WornItemEntry(uint32_t v) {
+  const uint32_t id=v>>20, items=0x8303C710, count=std::min<uint32_t>(api->read_u32(0x8370E7C8),4096);
+  for(uint32_t i=0;i<count && Readable(items+i*96,96);++i) if(api->read_u32(items+i*96+16)==id) return items+i*96;
+  return 0;
+}
+// The flags one list of a 52-byte wear option names (82310610 builds them:
+// +12 / +16 the active ones as 8-byte (flag, yes) pairs, +20 / +24 the required
+// and +28 / +32 the incompatible ones as 4-byte indices). False: not readable,
+// or a flag past the 255 clothing.h's Flags hold (then nothing is changed).
+bool ReadWearFlags(uint32_t wear,unsigned at,unsigned stride,coopclothing::Flags& out) {
+  const uint32_t list=api->read_u32(wear+at);
+  const int32_t count=int32_t(api->read_u32(wear+at+4));
+  if(count<=0) return true;
+  if(count>64 || !Readable(list,uint32_t(count)*stride)) return false;
+  for(int32_t i=0;i<count;++i) {
+    const uint32_t flag=api->read_u32(list+uint32_t(i)*stride);
+    if(flag>=256) return false;
+    out.Set(flag);
+  }
+  return true;
+}
+// An item's wear options as clothing.h asks about them (v: its 4 bytes, c: its
+// category, list / count: the item's +28 / +32). A piece counts for an option
+// when the item in that option is in the same category here. False: a flag
+// list not readable (then nothing is changed).
+bool ReadWearOptions(uint32_t v,int c,uint32_t list,uint32_t count,std::vector<coopclothing::WearOption>& options) {
+  const unsigned sent=(v>>14)&0x3F;
+  options.assign(count,coopclothing::WearOption{});
+  for(uint32_t k=0;k<count;++k) {
+    const uint32_t wear=list+k*52;
+    options[k].name=api->read_u32(wear);
+    if(!ReadWearFlags(wear,20,4,options[k].required) || !ReadWearFlags(wear,28,4,options[k].incompatible)) return false;
+    options[k].piece=k==sent || WornItemCategory((v&~(0x3Fu<<14))|(k<<14))==c;
+  }
+  return true;
+}
+// (clothing.h PutCuts) The cut and variant ids of a worn list's items in this
+// game's table: the wear option's +8 (MeshID) and the variant's +8
+// (VariantID) at the list's indices, as 8248DE28 reads them. kCutUnknown: the
+// item isn't in the table, or an index past its lists.
+std::vector<uint16_t> WornCuts(const uint8_t* worn,unsigned length) {
+  std::vector<uint16_t> ids;
+  if(!length || length!=1u+4u*worn[0]) return ids;
+  for(unsigned i=0;i<worn[0];++i) {
+    const uint32_t v=uint32_t(worn[1+4*i])<<24|uint32_t(worn[2+4*i])<<16|uint32_t(worn[3+4*i])<<8|worn[4+4*i];
+    const uint32_t item=WornItemEntry(v), wi=(v>>14)&0x3F, vi=v&0x7F;
+    uint32_t cut=coopclothing::kCutUnknown, variant=coopclothing::kCutUnknown;
+    if(item) {
+      const uint32_t wl=api->read_u32(item+28), wn=api->read_u32(item+32), vl=api->read_u32(item+36), vn=api->read_u32(item+40);
+      if(wi<wn && wn<=64 && Readable(wl,wn*52)) cut=api->read_u32(wl+wi*52+8);
+      if(vi<vn && vn<=128 && Readable(vl,vn*92)) variant=api->read_u32(vl+vi*92+8);
+    }
+    ids.push_back(uint16_t(std::min<uint32_t>(cut,coopclothing::kCutUnknown)));
+    ids.push_back(uint16_t(std::min<uint32_t>(variant,coopclothing::kCutUnknown)));
+  }
+  return ids;
+}
+// (clothing.h CutIndex) A received worn list with each item at the index this
+// game's table has the sender's cut and variant at (cuts: 2 ids per item,
+// empty: an older game or a stand-in, the list as it came). Two games whose
+// tables list an item's wear options in another order (the built-in clothing
+// mod on one, off or older on the other) mean the same cut this way.
+std::vector<uint8_t> ClothingByCut(const std::vector<uint8_t>& worn,const std::vector<uint16_t>& cuts,const char* who) {
+  using namespace coopclothing;
+  if(!clothing_cut_ids || worn.empty() || worn.size()!=1u+4u*worn[0] || cuts.size()!=2u*worn[0]) return worn;
+  std::vector<uint8_t> out=worn;
+  for(unsigned i=0;i<worn[0];++i) {
+    const uint32_t v=uint32_t(worn[1+4*i])<<24|uint32_t(worn[2+4*i])<<16|uint32_t(worn[3+4*i])<<8|worn[4+4*i];
+    const uint32_t item=WornItemEntry(v);
+    if(!item) continue;
+    const uint32_t wl=api->read_u32(item+28), wn=api->read_u32(item+32), vl=api->read_u32(item+36), vn=api->read_u32(item+40);
+    if(!wn || wn>64 || !vn || vn>128 || !Readable(wl,wn*52) || !Readable(vl,vn*92)) continue;
+    uint16_t here[128];
+    for(uint32_t k=0;k<wn;++k) here[k]=uint16_t(std::min<uint32_t>(api->read_u32(wl+k*52+8),0xFFFF));
+    const unsigned wi=CutIndex(here,wn,(v>>14)&0x3F,cuts[2*i]);
+    for(uint32_t k=0;k<vn;++k) here[k]=uint16_t(std::min<uint32_t>(api->read_u32(vl+k*92+8),0xFFFF));
+    const unsigned vi=CutIndex(here,vn,v&0x7F,cuts[2*i+1]);
+    const uint32_t fixed=(v&~((0x3Fu<<14)|0x7Fu))|(uint32_t(wi)<<14)|vi;
+    if(fixed==v) continue;
+    out[1+4*i]=uint8_t(fixed>>24); out[2+4*i]=uint8_t(fixed>>16); out[3+4*i]=uint8_t(fixed>>8); out[4+4*i]=uint8_t(fixed);
+    ++clothing_cut_mapped;
+    static unsigned logged=0;
+    if(logged++<40) {
+      char line[260];
+      std::snprintf(line,sizeof(line),"%s clothing: %s put on by its cut: wear option %u, variant %u here, sent as %u / %u (cut id %u, variant id %u; %08X -> %08X): the two games' clothing tables differ",
+                    who,ClothingCategoryName(WornItemCategory(fixed)).c_str(),wi,vi,(v>>14)&0x3F,v&0x7F,unsigned(cuts[2*i]),unsigned(cuts[2*i+1]),v,fixed);
+      ProbeLog(line);
+    }
+  }
+  return out;
+}
+// (clothing.h PickWearOption) Each torso / legs item (essential) of the list
+// about to go on, in a wear option the game takes with the rest of that list:
+// the game leaves an item off, silently, when a flag its wear option requires
+// isn't set by what else is worn (82312A60 from 82312B10). The sent option
+// stays whenever the game takes it; else another of the same item (the same
+// name first), written into the list's 4 bytes (bits 14-19). swaps: the items
+// (of any category) the game left off at an earlier dressing of this outfit,
+// each in the wear option ClothingWearRetry found for it (its 4 bytes with
+// that option); those go on so and aren't asked about again.
+void ClothingWearFallback(std::vector<uint8_t>& on,uint64_t essential,const char* who,const std::vector<uint32_t>* swaps=nullptr) {
+  using namespace coopclothing;
+  if(!clothing_wear_fallback || on.empty() || on.size()!=1u+4u*on[0]) return;
+  const unsigned n=on[0];
+  auto value=[&](unsigned i) { return uint32_t(on[1+4*i])<<24|uint32_t(on[2+4*i])<<16|uint32_t(on[3+4*i])<<8|on[4+4*i]; };
+  uint64_t swapped=0;   // (items)
+  if(swaps) for(unsigned i=0;i<n && i<64;++i) for(const uint32_t to:*swaps) {
+    if((value(i)^to)&~(0x3Fu<<14)) continue;
+    on[1+4*i]=uint8_t(to>>24); on[2+4*i]=uint8_t(to>>16); on[3+4*i]=uint8_t(to>>8); on[4+4*i]=uint8_t(to);
+    swapped|=uint64_t(1)<<i;
+    break;
+  }
+  if(!essential) return;
+  // (Each item's wear option as it goes on; 0: its item isn't in the table.)
+  auto option=[&](uint32_t v,uint32_t& list,uint32_t& count) {
+    const uint32_t item=WornItemEntry(v);
+    list=item ? api->read_u32(item+28) : 0; count=item ? api->read_u32(item+32) : 0;
+    const uint32_t index=(v>>14)&0x3F;
+    return item && count<=64 && index<count && Readable(list,count*52) ? list+index*52 : 0u;
+  };
+  for(unsigned i=0;i<n;++i) {
+    const uint32_t v=value(i);
+    const int c=WornItemCategory(v);
+    uint32_t list=0, count=0;
+    if(c<0 || !(essential&Bit(c)) || (i<64 && (swapped>>i&1)) || !option(v,list,count)) continue;
+    Flags active;
+    bool ok=true;
+    for(unsigned k=0;k<n && ok;++k) {
+      uint32_t l=0, m=0;
+      if(k==i) continue;
+      if(const uint32_t wear=option(value(k),l,m)) ok=ReadWearFlags(wear,12,8,active);
+    }
+    const unsigned sent=(v>>14)&0x3F;
+    std::vector<WearOption> options;
+    if(!ok || !ReadWearOptions(v,c,list,count,options)) continue;
+    const unsigned pick=PickWearOption(options.data(),count,sent,active);
+    static unsigned logged=0;
+    if(pick==sent) {
+      if(!active.HasAll(options[sent].required) && logged++<40) {
+        char line[240];
+        std::snprintf(line,sizeof(line),"%s clothing: the game won't take its %s as sent (wear option %u of %u needs a flag nothing else it wears sets), and no other wear option of that item fits",
+                      who,ClothingCategoryName(c).c_str(),sent,count);
+        ProbeLog(line);
+      }
+      continue;
+    }
+    const uint32_t fixed=(v&~(0x3Fu<<14))|(uint32_t(pick)<<14);
+    on[1+4*i]=uint8_t(fixed>>24); on[2+4*i]=uint8_t(fixed>>16); on[3+4*i]=uint8_t(fixed>>8); on[4+4*i]=uint8_t(fixed);
+    ++clothing_wear_fixed;
+    if(logged++<40) {
+      char line[260];
+      std::snprintf(line,sizeof(line),"%s clothing: %s goes on in wear option %u, not %u as sent (%08X -> %08X): the game would leave the sent one off (a flag it requires isn't set by the rest of the outfit; %s)",
+                    who,ClothingCategoryName(c).c_str(),pick,sent,v,fixed,options[pick].name==options[sent].name ? "the same style" : "another style");
+      ProbeLog(line);
+    }
+  }
+}
+
 uint64_t clothing_dropped=0;         // what the last ClothingAfterWear found the game didn't put on
 
 // Right before an outfit goes on (the record's own pieces about to come off):
@@ -2025,11 +2773,18 @@ uint64_t clothing_dropped=0;         // what the last ClothingAfterWear found th
 // spare; then the items that still have no component are left off. promoted:
 // what this outfit's base layer needs besides (clothing.h Promote);
 // unknown_players: players here whose outfit hasn't come yet (the rest leaves
-// room for their base layers too, HeadroomBytes). Returns the worn list to put
-// on; fit says what was left off and why.
+// room for their base layers too, HeadroomBytes). reserve: kReserveSlots
+// counts (the second half: the others' torso and legs, grown right after this
+// outfit's own and before its hair or shoes). Returns the worn list to put
+// on (a top or trousers the game would leave off in another wear option,
+// ClothingWearFallback; swaps: the wear options found for items it did leave
+// off, ClothingWearRetry); fit says what was left off and why. detail_off:
+// the small extras left off for the distance (clothing.h DetailFar,
+// ClothingDetailMask; performance_review_2026-12-20 #6).
 std::vector<uint8_t> ClothingPlan(GuestScratch& scratch,uint32_t custom,const uint8_t* worn,unsigned length,coopclothing::Tier tier,coopclothing::Fit& fit,const char* who,
-                                  const uint16_t* reserve=nullptr,uint64_t promoted=0,unsigned unknown_players=0) {
+                                  const uint16_t* reserve=nullptr,uint64_t promoted=0,unsigned unknown_players=0,const std::vector<uint32_t>* swaps=nullptr,uint64_t detail_off=0) {
   using namespace coopclothing;
+  PerfPart perf("clothing: plan");
   fit=Fit{};
   if(!length || length!=1u+4u*worn[0]) return std::vector<uint8_t>(worn,worn+length);
   ClothingStart();
@@ -2041,8 +2796,11 @@ std::vector<uint8_t> ClothingPlan(GuestScratch& scratch,uint32_t custom,const ui
     cats[i]=WornItemCategory(uint32_t(worn[1+4*i])<<24|uint32_t(worn[2+4*i])<<16|uint32_t(worn[3+4*i])<<8|worn[4+4*i]);
     if(cats[i]>=0 && !ClothingGrowable(cats[i])) cats[i]=-1;   // (no ring to grow, Max_equipped 0: goes on as 2.4 put it on, not "left off for memory")
   }
+  // (Torso and legs: part of this outfit's base layer whatever their category.)
+  const uint64_t essential=clothing_core_first ? Essential(cats.data(),n) : 0;
+  promoted|=essential;
   uint16_t want[kCategories], held[kCategories];
-  Want(cats.data(),n,tier,want,promoted);
+  Want(cats.data(),n,tier,want,promoted,essential,detail_off);
   ClothingHeld(custom,held);
   Grow grow[kCategories];
   uint64_t headroom=0;   // this outfit's base layer (RestFits, HeadroomBytes)
@@ -2058,7 +2816,9 @@ std::vector<uint8_t> ClothingPlan(GuestScratch& scratch,uint32_t custom,const ui
     Grow& g=grow[c];
     g.count=count; g.others=in_use-std::min<unsigned>(in_use,held[c]);
     if(base) g.base=want[c]; else g.rest=want[c];
+    if(essential&Bit(c)) g.ess=want[c];
     g.reserve=uint16_t(others_lack); reserved+=others_lack;
+    g.reserve_ess=uint16_t(reserve && clothing_core_first ? std::min<unsigned>(others_lack,reserve[kCategories+c]) : 0);
     if(base) headroom+=uint64_t(want[c])*BufferBytes(api->read_u32(kClothingCategories+c*36+12));
   }
   headroom=HeadroomBytes(headroom,unknown_players);
@@ -2077,48 +2837,70 @@ std::vector<uint8_t> ClothingPlan(GuestScratch& scratch,uint32_t custom,const ui
     }
     if(!need) return true;
     for(const Arena& a:clothing_arenas) { const uint32_t at=AlignUp(a.used,kBufferAlign); if(at<a.size) room+=a.size-at; }
-    room+=uint64_t(RoomMb(PhysicalFreeMb(scratch),clothing_low.Low(MonoMs()),ArenasBytes(clothing_arenas)))<<20;
+    PerfPart perf_query("clothing: memory query (MmQueryStatistics)");
+    room+=uint64_t(RoomMb(PhysicalFreeMb(scratch),clothing_low.Low(MonoMs()),LowArenasBytes(clothing_arenas)))<<20;
+    if(const uint32_t high_mb=HighFreeMb(scratch); high_mb>kHighKeepMb) room+=uint64_t(high_mb-kHighKeepMb)<<20;
     return RestFits(need,headroom,room);
   };
   const unsigned added_before=clothing_added;
-  const int stages=GrowRings(grow,[&](int c) { return AddClothingComponent(scratch,c); },rest_ok);
+  const int stages=GrowRings(grow,[&](int c) { PerfPart perf_add("clothing: components added"); return AddClothingComponent(scratch,c); },rest_ok);
   int usable[kCategories]{};
-  for(int c=0;c<kCategories;++c) usable[c]=BaseFor(c,promoted) ? Usable(grow[c].count,grow[c].others) : UsableRest(grow[c].count,grow[c].others,grow[c].reserve);
-  fit=FitOutfit(cats.data(),n,tier,usable,promoted);
-  fit.grown=stages;
+  for(int c=0;c<kCategories;++c)
+    usable[c]=(essential&Bit(c)) ? Usable(grow[c].count,grow[c].others) :
+              BaseFor(c,promoted) ? UsableBase(grow[c].count,grow[c].others,grow[c].reserve_ess) : UsableRest(grow[c].count,grow[c].others,grow[c].reserve);
+  fit=FitOutfit(cats.data(),n,tier,usable,promoted,essential,detail_off);
+  fit.grown=stages; fit.essential=essential;
   static unsigned logged=0;
   if(logged++<200) {
-    static const char* const grown[]={"its base layer short of memory","its base layer; not all the others'","every base layer here; not the rest",
-                                      "all of it; no spare","all of it and a spare"};
+    static const char* const grown[]={"its torso and legs short of memory","its torso and legs; not all the others'","every torso and legs here; its base layer short of memory",
+                                      "its base layer; not all the others'","every base layer here; not the rest","all of it; no spare","all of it and a spare"};
     char line[800];
-    std::snprintf(line,sizeof(line),"%s clothing plan (%s): %u items, %u go on (%u not known here), %u left off for the distance, %u for memory (%s); grown: %s (%u base-layer items of the others here held for them); %u components added, pool %u components / %.1f MB in %zu arenas",
-                  who,tier==kFull?"full":tier==kBase?"base layer":"nothing, memory low",n,fit.kept,fit.unknown,fit.left_far,fit.left_short,ClothingCategoryList(fit.lacking).c_str(),
+    // (Round 3: "left off for the distance" for every tier's cut. The base
+    // layer is memory's tier - a far player while memory is short, or extras
+    // taken for the others' base layers - and torso and legs too.)
+    const char* const cut=tier==kBase ? "outside its base layer (the base-layer tier: memory short)" : tier==kCore ? "outside its torso and legs (memory short: for the others' tops and trousers)" :
+                          tier==kNone ? "(all: memory low)" : "for the distance";
+    std::snprintf(line,sizeof(line),"%s clothing plan (%s): %u items, %u go on (%u not known here), %u left off %s, %u for memory (%s); grown: %s (%u base-layer items of the others here held for them); %u components added, pool %u components / %.1f MB in %zu arenas",
+                  who,tier==kFull?"full":tier==kBase?"base layer":tier==kCore?"torso and legs":"nothing, memory low",n,fit.kept,fit.unknown,fit.left_far,cut,fit.left_short,ClothingCategoryList(fit.lacking).c_str(),
                   grown[std::clamp(stages,0,int(kStages))],reserved,clothing_added-added_before,clothing_added,clothing_bytes/1048576.0,clothing_arenas.size());
+    // (performance_review_2026-12-20 #6: and the small extras left off for the distance, clothing_detail_m.)
+    if(fit.left_detail) { const size_t at=std::strlen(line); std::snprintf(line+at,sizeof(line)-at,"; %u small extras off beyond %.0f m for the distance (%s)",fit.left_detail,clothing_detail_m,ClothingCategoryList(fit.detail).c_str()); }
     ProbeLog(line);
   }
-  return Filter(worn,length,fit.keep);
+  std::vector<uint8_t> on=Filter(worn,length,fit.keep);
+  ClothingWearFallback(on,essential,who,swaps);
+  return on;
 }
-// Right after an outfit went on, before the game's queue loads its pieces: the
-// record's nodes say where each item went. A category the plan didn't see
-// coming (worn, not planned, not left off on purpose) gets its component now
-// (if memory allows; outside the base layer only when the plan grew the rest
-// too, so this never puts a hat before someone's pants: review_clothing12 L7);
-// what the plan put on and no node is in was dropped by the game
-// (clothing_dropped: the hat-wear hair without its hat), and the difference is
-// logged. (Read from the nodes, not the slot's list, which never shrinks: a
-// drop on a re-dress or in a reused slot was invisible, review M4.)
+// After an outfit went on and the game's queue has run the wear (8248DE28
+// only queues it, 8248D088; the nodes are linked when the queue runs each
+// request, 8248B588: the first dressing pumps the queue, 8248CFC8, a later
+// one waits for it, clothing.h WearSettled): the record's nodes say where
+// each item went. A category the plan didn't see coming (worn, not planned,
+// not left off on purpose) whose node got no component gets one now for the
+// next dressing (if memory allows; outside the base layer only when the plan
+// grew the rest too, so this never puts a hat before someone's pants:
+// review_clothing12 L7); what the plan put on and no node is in was dropped
+// by the game (clothing_dropped: the hat-wear hair without its hat), and the
+// difference is logged. (Read from the nodes, not the slot's list, which
+// never shrinks: a drop on a re-dress or in a reused slot was invisible,
+// review M4. Read right after the wear, as it was until round 2, no new item
+// had a node yet: "planned but not worn" listed the whole outfit at every
+// dressing, and any dressing that left a hat off promoted it.)
 void ClothingAfterWear(GuestScratch& scratch,uint32_t custom,const coopclothing::Fit& fit,const char* who) {
   using namespace coopclothing;
   clothing_dropped=0;
   if(!Readable(custom,12) || api->read_u32(custom+8)>=12) return;
-  uint16_t nodes[kCategories];
-  const uint64_t bits=ClothingNodeCategories(custom,nodes), unplanned=bits&~fit.on&~(fit.lacking|fit.distant);
+  uint16_t nodes[kCategories], held[kCategories];
+  const uint64_t bits=ClothingNodeCategories(custom,nodes), unplanned=bits&~fit.on&~(fit.lacking|fit.distant|fit.detail);
+  ClothingHeld(custom,held);
   const unsigned added_before=clothing_added;
   for(int c=0;c<kCategories;++c) {
     if(!(unplanned&Bit(c)) || (!BaseLayer(c) && fit.grown<kStageRest)) continue;
     unsigned count, in_use;
     ClothingRing(c,count,in_use);
-    while(count<in_use+nodes[c] && AddClothingComponent(scratch,c)) ++count;
+    // (Its nodes left without a component, less the free ones in the ring.)
+    const unsigned need=nodes[c]-std::min(nodes[c],held[c]);
+    while(count<in_use+need && AddClothingComponent(scratch,c)) ++count;
   }
   clothing_dropped=fit.on&~bits;
   if(unplanned || clothing_dropped) {
@@ -2132,6 +2914,9 @@ void ClothingAfterWear(GuestScratch& scratch,uint32_t custom,const coopclothing:
   }
 }
 
+// (Perf part names used in more than one place: one pointer each, SectionTimer.)
+const char* const kPerfWear="clothing: wear (8248DE28)";
+const char* const kPerfLoadWait="clothing: load wait (8248CFC8)";
 // Takes every item off (8248D198 per item, then 8248D340), like the first
 // half of 82318B38. Its second half wipes the slot's tables, which leaves the
 // character unable to show clothing, so it is not used.
@@ -2143,6 +2928,7 @@ void UnwearAll(GuestScratch& scratch,uint32_t custom) {
     scratch.ctx.r4.u64=api->read_u32(kSlotTables+13120+slot*1080+i*20);
     scratch.Call(0x8248D198);
   }
+  PerfPart perf(kPerfLoadWait);
   scratch.Call(0x8248CFC8);
   scratch.ctx.r3.u64=custom; scratch.Call(0x8248D340);
   scratch.Call(0x8248CFC8);
@@ -2172,6 +2958,7 @@ bool WearItems(GuestScratch& scratch,uint32_t custom,const uint8_t* worn,unsigne
   std::memcpy(api->guest_pointer(buffer),worn,length);
   api->write_u32(reader,length); api->write_u32(reader+4,buffer); api->write_u32(cursor,0);
   scratch.ctx.r3.u64=custom; scratch.ctx.r4.u64=reader; scratch.ctx.r5.u64=cursor; scratch.ctx.r6.u64=0;
+  PerfPart perf(kPerfWear);
   return scratch.Call(0x8248DE28) && api->read_u32(cursor)==length;
 }
 
@@ -2196,9 +2983,9 @@ bool DressPlayerObject(GuestScratch& scratch,uint32_t obj,const uint8_t* worn,un
   std::memcpy(api->guest_pointer(buffer),worn,length);
   api->write_u32(reader,length); api->write_u32(reader+4,buffer); api->write_u32(cursor,0);
   scratch.ctx.r3.u64=custom; scratch.ctx.r4.u64=reader; scratch.ctx.r5.u64=cursor; scratch.ctx.r6.u64=0;
-  if(!scratch.Call(0x8248DE28)) return false;
-  if(plan) ClothingAfterWear(scratch,custom,*plan,who ? who : "Player");
-  scratch.Call(0x8248CFC8);
+  { PerfPart perf(kPerfWear); if(!scratch.Call(0x8248DE28)) return false; }
+  { PerfPart perf(kPerfLoadWait); scratch.Call(0x8248CFC8); }
+  if(plan) ClothingAfterWear(scratch,custom,*plan,who ? who : "Player");   // (after the queue ran: the nodes are linked now)
   char line[160];
   std::snprintf(line,sizeof(line),"Dress slot %u: listed %u, after taking off %u, now %u (read %u of %u bytes)",
                 api->read_u32(custom+8),before,cleared,WornCount(custom),api->read_u32(cursor),length);
@@ -2331,6 +3118,16 @@ enum : uint32_t { kEventAction=1, kEventDamage=2, kEventCall=3,
                   kEventWaypoint=36,      // 2.2.19, a player -> every game: its own map waypoint, a[0] 1 set / 0 cleared, a[1..3] the target
                   kEventPedStyle=34,      // 2.2.15, owner -> a member (after the person's WWC1) or its members (a new draw): a person's walk style, a[0] its NetId handle, a[1] stand +1064 | walk +1068 << 8 | run +1080 << 16 | cower stand +1076 << 24, a[2] cower run +1072 | ready +1084 << 8 | props dropped (+212 0x1000) << 16 (255: none), a[3] its full tag (3.0)
                   kEventWorldDoor=33,     // 2.2.11, a player -> every game: it kicked or pushed a world door open (823F57E0 from the person update 82441B00): a[0] the door's name hash (FNV-1a), a[1]-a[3] its position, a[4] the direction, a[5] its index in its chunk
+                  kEventActivityScore=53, // (issue #92, mod.ini activity_scores) a[0] 1: a player -> the mission host, points it made in its own copy of the mission host's activity: a[1] the activity's type (2 Insurance Fraud, 7 Mayhem), a[2] the points, a[3] its mission's hash; a[0] 2: the mission host -> each other game, twice a second while one runs: a[1] the type, a[2] its score, a[3] the receiver's points in it so far, a[4] the hash (older builds ignore the kind)
+                  kEventSpawner=54,       // (shared) a player -> every game, on a change and every 5 s: a[0] 1 its game asks for spawn spots (people points or traffic spots in the last 45 s), 0 it asks for none (its player inside an interior): the spawn veto leaves no spot to a game that fills none (older builds ignore it)
+                  kEventMissionItem=55,   // (mod.ini mission_anyone) a player whose game mirrors a mission -> the mission host: it picked up an object the mission placed: a[0] its script name's hash, a[1] the mission's hash; a[2] 1: the mission host -> every game: that object is taken (older builds ignore the kind)
+                  kEventMissionSync=56,   // a player whose game just started the mission host's mission -> the mission host: a[0] the mission's hash: its groups and last objective again, for this player alone
+                  kEventMissionAsleep=57, // (mission_anyone) the mission host -> every game, once a second while there are any: people of its mission that aren't in its world (an indoor part loads round its own player alone): a[0] how many follow, a[1..7] their script names' hashes
+                  kEventPedAim=62,        // owner: whom a person of its world aims at (820D8168): a[0] its NetId handle, a[1] kind (0 nobody, 2 the sender's player, 3 a player: slot a[2], 4 a person: handle a[2], its origin in bits 4-7) and the tag's short bits
+                  kEventLevelDeath=61,    // a level's own person (a shop's clerk: LevelPlacedPerson) died in the sender's game: a[0] its name's hash, a[1..3] where
+                  kEventMissionTrigger=60,  // (mission_anyone) a player whose game mirrors a mission -> the mission host: it walked into (a[2] 1) or out of (0) a place the mission waits at (on_trigger / on_trigger_exit): a[0] its script name's hash, a[1] the mission's
+                  kEventMissionMover=59,  // (mission_anyone) a player whose game mirrors a mission -> the mission host: it broke a level object the mission waits for (on_mover_destroyed): a[0] its script name's hash, a[1] the mission's, a[2] the kind of damage
+                  kEventMissionDeath=58,  // (mission_anyone) a[2] 0: a player -> the mission host: such a person (a[0] its script name's hash, a[1] the mission's) died in this player's game; a[2] 1: the mission host -> every game: it is dead
                   kEventAnim=32           // 2.2.10, a player -> every game, on change and every 5 s: a[0] its animation state +952 (a pose: set_animation_state 824DA2A0, the SR Tweak Menu's), a[1] its custom animation's name hash (+756 297: 826F5C20, play_custom_action_do 824D8FB8; 0 none), a[2] that call's r5, a[3..6] its f1-f4, a[7] the action of ours still playing (-1 none)
 };
 // In-game effects on people: the arrow over the characters a mission wants
@@ -2431,6 +3228,21 @@ std::array<HitFrom,kSlots> hit_from{};
 bool HandForwardHit(const struct Event& e,bool car,const HitBy& by);   // (with the hand-over)
 // The next damage event from `origin` is a forwarded one: the attacker it names (true; `attacker` set, 0 when not here).
 bool HitFromNow(uint8_t origin,uint64_t now,uint32_t& attacker);
+extern bool world_spawner_off[];   // (with the spawn veto, further down)
+uint32_t mirror_failed_hash=0; uint64_t mirror_failed_at=0;   // game thread: the mission host's mission that failed, ended here (ApplyHostHud; UpdateMissionMirror)
+int host_left_said=-1; uint64_t host_left_said_at=0;   // network thread: the slot whose leaving "the host left. ..." has just announced
+uint64_t mirror_fail_tidy_since=0;   // game thread: a failure was ended here without its screen; the screen's "exit" answer is still owed (MissionFailTidy)
+bool mirror_fail_activity_text=false; // game thread: that failure was an activity's with a reason text (the mission host's game shows its screen)
+bool mission_return=true;            // mod.ini mission_return: a mirroring player is put back where it stood before the mission when it fails or its host leaves
+float mirror_from[3]{}, mirror_from_rows[9]{}; bool mirror_from_set=false, mirror_brought=false;   // game thread: that spot; whether co-op's follow moved this player away from it (for the log: the mission's own script does too)
+uint32_t mirror_from_hash=0;         // game thread: the mission that spot was noted for (MirrorNoteSpot)
+uint64_t mirror_return_at=0;         // game thread: the move back is due then (once the end here went through)
+bool mirror_returned=false;          // game thread: moved back; the same mission started again (a retry) brings this player over again
+void MissionSyncFor(uint8_t slot);
+void TakeMissionSleeper(struct GuestScratch& scratch,const struct Event& e,uint64_t now);
+void TakeMissionMover(struct GuestScratch& scratch,const struct Event& e,uint32_t avatar,const char* who);
+void TakeMissionTrigger(const struct Event& e,uint64_t now);
+void MissionTriggersTick(struct GuestScratch& scratch,uint64_t now);
 void TakeMissionLock(const struct Event& e,uint64_t now);   // (3.0 phase 2c: the mission lock, with the missions)
 void ApplyPedAction(GuestScratch& scratch,const struct Event& e,uint64_t now);
 void ApplyPedCall(GuestScratch& scratch,const struct Event& e,uint64_t now);
@@ -2455,6 +3267,35 @@ std::vector<Event> events_out, events_in;
 std::atomic<uint32_t> ped_actions_sent{0}, ped_actions_played{0}, ped_calls_sent{0}, ped_calls_played{0};
 uint32_t own_actions_blocked=0; // game thread (joiner): actions a copy's own AI tried
 std::atomic<uint32_t> actions_sent{0}, actions_played{0}, hits_sent{0}, hits_taken{0};
+// The server-1 test (2026-12-19): what of this player's actions went out and
+// what of the others' played here, per 10 s (the "Actions:" line). The
+// "Action .. on Player" lines had a cap of 40 for the whole session, used up
+// by the idle moves before the test's reload and second melee move: now a
+// budget that refills. Reloads are actions 164-173 (82474AB0 plays one by
+// stance through 82444F88), the taunts 598-600 and 271 / 272.
+std::atomic<uint32_t> act_sent{0}, act_sent_reloads{0}, act_sent_melee{0}, act_sent_calls{0}, act_sent_taunts{0}, taunts_refused{0};
+std::atomic<uint32_t> act_played{0}, act_played_reloads{0}, act_played_taunts{0}, act_refused_set{0}, act_refused_busy{0}, act_last_refused{0};
+std::atomic<uint32_t> trigger_pulls{0}, fire_calls_idle{0};   // this player's: trigger pulls (releases after a fire call), fire calls that fired nothing
+std::atomic<uint32_t> guns_armed{0}, guns_put_away{0}, guns_raised{0};   // updates of other players' characters with their gun in hand here; of them put away by the game (+2328) / raised
+// Round 2 (the server-2 test, 2026-12-19). The "reload" that did not show was
+// never played: the acting game had another mod's no-reload on (the magazine
+// read 6 before each of its six shots) and the action refused on the watching
+// game was an idle move, sent "only when free" (r6 0). What a reload request
+// did here is now logged (ReloadHook) and a magazine that fills between two
+// shots with no reload action is counted (FireHook). On the receiver a reload
+// or taunt the character has but can't start at once is tried again every
+// update for action_wait ms (RetryWaitingActions). 8246F008 also gives 593 and
+// 595 (drive-by seats) as reload actions.
+std::atomic<uint32_t> act_waited_played{0}, act_wait_gave_up{0}, act_refused_free{0};   // others' reloads / taunts played after waiting, given up; "only when free" ones left out while busy
+std::atomic<uint32_t> reloads_asked{0}, reloads_no_anim{0}, mag_refills{0}, jumps_own{0}, jumps_no_key{0};   // this player's
+uint32_t own_reload_actions=0;   // game thread: reload actions of this player sent since the start (ReloadHook, FireHook)
+int action_wait_ms=1500;         // mod.ini [settings] action_wait (ms; 0 = a refused reload or taunt is not tried again, as before)
+inline bool ReloadActionId(uint32_t a) { return (a>=164 && a<=173) || a==593 || a==595; }
+inline bool TauntActionId(uint32_t a) { return (a>=598 && a<=600) || a==271 || a==272; }
+struct LogBudget {   // n lines per 10 s
+  uint64_t from=0; unsigned used=0;
+  bool Take(uint64_t now,unsigned n) { if(now-from>=10000) { from=now; used=0; } return used++<n; }
+};
 std::atomic<uint32_t> events_dropped{0};
 std::atomic<uint32_t> net_resent{0}, net_dropped{0};   // session totals for the Perf line
 
@@ -2524,6 +3365,49 @@ void UnpackActionFloats(GuestScratch& scratch,const Event& e) {
   scratch.ctx.f1.f64=f[0]; scratch.ctx.f2.f64=f[1]; scratch.ctx.f3.f64=f[2];
 }
 void SendLocalAnimSet(uint32_t player,uint64_t now,bool repeat);   // (3.0, protocol 13: with the poses, further down)
+// Round 2: where a jump of this player came from (the server-2 test: both
+// players jumped with nobody at the controls). 82443DD8(human) is the game's
+// jump: the take-off action by stance (32, or 33-36) through 82444F88, then
+// state 4/1; the jump's update plays 52 in the air (823F6E78) and the landing
+// 46 / 42 (82460BF0). Its callers: the controls 8216A038 (return address
+// 8216ACDC; needs the pad state's jump button, X: Space on the keyboard) and
+// three of multiplayer's message handlers (823693D0, 823AFA88, 823A8240),
+// which don't run in single player. The mod never calls it and replays
+// another player's actions and states under replicated_depth only. So the
+// caller, the pad state's last X (InputHook) and the keyboard's Space are
+// logged with each take-off of this player: "(no jump key seen: <cause>)"
+// when the jump did not come from the controls with X down.
+uint32_t jump_call_lr=0; int jump_call_depth=0;   // game thread: inside 82443DD8 for this player; its return address
+std::atomic<uint64_t> pad_jump_at{0};             // (InputHook) when a controller state last had X (0x4000) down
+std::atomic<uint32_t> pad_jump_stick{0};          // its left stick then (x<<16 | y, s16 each)
+WmlGuestFunction original_jump=nullptr;
+void JumpHook(WmlContext* c,uint8_t* b) {
+  if(uint32_t(api->get_r(c,3))!=api->read_u32(0x8309ABEC) || !connected.load() || replicated_depth) { original_jump(c,b); return; }
+  jump_call_lr=api->get_lr(c);
+  ++jump_call_depth; original_jump(c,b); --jump_call_depth;
+}
+// The take-off's cause for the "Our action" line; false when no jump key was seen.
+bool JumpCause(uint64_t now,char* out,size_t size) {
+  const uint64_t at=pad_jump_at.load(), age=at ? now-at : ~0ull;
+  const uint32_t st=pad_jump_stick.load();
+  DWORD pid=0; const HWND fg=GetForegroundWindow(); if(fg) GetWindowThreadProcessId(fg,&pid);
+  const bool front=pid==GetCurrentProcessId(), space=(GetAsyncKeyState(VK_SPACE)&0x8000)!=0;
+  char facts[160];
+  std::snprintf(facts,sizeof(facts),"the keyboard's Space %s and W/A/S/D %d%d%d%d, this game's window %s",space ? "down" : "up",(GetAsyncKeyState('W')&0x8000)!=0,(GetAsyncKeyState('A')&0x8000)!=0,
+                (GetAsyncKeyState('S')&0x8000)!=0,(GetAsyncKeyState('D')&0x8000)!=0,front ? "in front" : "not in front");
+  const bool controls=jump_call_depth && jump_call_lr==0x8216ACDCu;
+  if(controls && age<=500) {
+    std::snprintf(out,size," (jump from the controls: X in the pad state %llu ms ago with the left stick %d/%d, %s)",static_cast<unsigned long long>(age),int(int16_t(st>>16)),int(int16_t(st&0xFFFF)),facts);
+    return true;
+  }
+  char cause[120];
+  if(!jump_call_depth) std::snprintf(cause,sizeof(cause),"82444F88 called outside the game's jump 82443DD8");
+  else if(!controls) std::snprintf(cause,sizeof(cause),"the jump 82443DD8 called from %08X, not from the controls",jump_call_lr);
+  else if(!at) std::snprintf(cause,sizeof(cause),"the controls called it, but no pad state has had X since the start");
+  else std::snprintf(cause,sizeof(cause),"the controls called it, the pad state's last X was %llu ms ago",static_cast<unsigned long long>(age));
+  std::snprintf(out,size," (no jump key seen: %s; %s)",cause,facts);
+  return false;
+}
 void PlayActionHook(WmlContext* c,uint8_t* b) {
   {
     // The driver our player pulls out of a car: its moves go to the other
@@ -2596,6 +3480,33 @@ void PlayActionHook(WmlContext* c,uint8_t* b) {
     PackActionFloats(c,e); QueueEvent(e); ++actions_sent;
     action_sent=int32_t(api->get_r(c,4));   // (2.2.10: its end goes in kEventAnim)
     ClimbSendLog("action",uint32_t(api->get_r(c,4)),uint32_t(api->get_r(c,5)));   // (3.0: in the 2.5 s after our climb started)
+    // (server-1 test: what went out, by kind; a melee move's action is one played with +1956 set)
+    original_play_action(c,b);
+    const bool played=api->get_r(c,3)!=0, melee=api->read_u32(human+1956)!=0xFFFFFFFFu;
+    ++act_sent;
+    if(ReloadActionId(action_id)) { ++act_sent_reloads; ++own_reload_actions; }
+    if(TauntActionId(action_id)) ++act_sent_taunts;
+    if(melee) ++act_sent_melee;
+    // (round 2: a take-off, 32-36, with where it came from; one with no jump key seen is always logged)
+    const bool takeoff=action_id>=32 && action_id<=36;
+    char cause[340]=""; bool keyed=true;
+    const uint64_t t=MonoMs();
+    static uint64_t takeoff_at=0;
+    if(takeoff) { keyed=JumpCause(t,cause,sizeof(cause)); ++jumps_own; if(!keyed) ++jumps_no_key; takeoff_at=t; }
+    else if(action_id==52 && t-takeoff_at>3000) std::snprintf(cause,sizeof(cause)," (the jump's air action with no take-off of this player's in the last 3 s: a fall into the jump state, or that state was set by something else)");
+    static LogBudget budget, unkeyed;
+    if(budget.Take(t,12) || (!keyed && unkeyed.Take(t,6))) {
+      char line[480];
+      std::snprintf(line,sizeof(line),"Our action %02X sent (%X %X %X)%s%s%s%s: %s here%s",action_id,e.a[1],e.a[2],e.a[3],ReloadActionId(action_id)?", a reload":"",
+                    TauntActionId(action_id)?", a taunt":"",melee?", in a melee move":"",!e.a[2] && !takeoff?", only when free":"",played?"playing":"refused",cause);
+      ProbeLog(line);
+    }
+    return;
+  }
+  // (round 2: a jump's action on this player inside a replayed call would be another player's move landing here)
+  if(human && human==api->read_u32(0x8309ABEC) && replicated_depth && connected.load() && ((action_id>=32 && action_id<=36) || action_id==52)) {
+    static LogBudget budget;
+    if(budget.Take(MonoMs(),6)) { char line[160]; std::snprintf(line,sizeof(line),"Action %02X on this player inside a replayed call (from %08X, depth %d): not this player's own jump",action_id,api->get_lr(c),replicated_depth); ProbeLog(line); }
   }
   original_play_action(c,b);
 }
@@ -2669,7 +3580,7 @@ void SwingHook(WmlContext* c,uint8_t* b) {
 WmlGuestFunction original_punch=nullptr;
 void PunchHook(WmlContext* c,uint8_t* b) {
   const bool mine=uint32_t(api->get_r(c,3))==api->read_u32(0x8309ABEC) && connected.load() && !replicated_depth;
-  if(mine) { LogLocalCall("punch",c); QueueCall(0x82459430,c); ++actions_sent; }
+  if(mine) { LogLocalCall("punch",c); QueueCall(0x82459430,c); ++actions_sent; ++act_sent_calls; }
   // Only our own punch is sent whole; people's punches and kicks go out as
   // the actions they play (their attacks weren't shown in the other game).
   if(mine) { ++replicated_depth; original_punch(c,b); --replicated_depth; } else original_punch(c,b);
@@ -2815,7 +3726,7 @@ void AttackHook(WmlContext* c,uint8_t* b) {
     }
   }
   const bool mine=uint32_t(api->get_r(c,3))==api->read_u32(0x8309ABEC) && connected.load() && !replicated_depth;
-  if(mine) { LogLocalCall("melee attack",c); QueueCall(0x82458EB8,c); ++actions_sent; }
+  if(mine) { LogLocalCall("melee attack",c); QueueCall(0x82458EB8,c); ++actions_sent; ++act_sent_calls; }
   if(mine) { ++replicated_depth; original_attack(c,b); --replicated_depth; } else original_attack(c,b);
 }
 void StateHook(WmlContext* c,uint8_t* b) {
@@ -2829,6 +3740,11 @@ void StateHook(WmlContext* c,uint8_t* b) {
   // stayed in 8/17 for good after a get-up to a free spot.
   if(state==8 && connected.load() && !replicated_depth && AvatarSlotOf(uint32_t(api->get_r(c,3)))>=0 && api->get_lr(c)!=0x82463C08u) return;
   if(state==8 && SharedPersonCall(0x82441308,c)) return;
+  // (round 2: the jump state on this player inside a replayed call, or a take-off 4/1 outside the game's jump 82443DD8, would be another player's jump landing here)
+  if(state==4 && connected.load() && uint32_t(api->get_r(c,3))==api->read_u32(0x8309ABEC) && (replicated_depth || (uint32_t(api->get_r(c,5))==1 && !jump_call_depth))) {
+    static LogBudget budget;
+    if(budget.Take(MonoMs(),6)) { char line[160]; std::snprintf(line,sizeof(line),"State 4/%X on this player from %08X %s: not this player's own jump",uint32_t(api->get_r(c,5)),api->get_lr(c),replicated_depth ? "inside a replayed call" : "outside the game's jump 82443DD8"); ProbeLog(line); }
+  }
   if(uint32_t(api->get_r(c,3))==api->read_u32(0x8309ABEC) && connected.load() && !replicated_depth) {
     // Jumps (4) and state 8 always (since 2.1 the other games drop 8: the
     // pose's ragdoll bit decides there); the other movement states
@@ -2989,6 +3905,7 @@ int capture_hit=0;                  // game thread: in our player's shot: the fi
 uint32_t capture_shooter=0;         // game thread (host, 2.2 Package C): in a shot of this person of its world stream: the same
 bool hit_valid=false; float hit_point[3]{};
 bool auto_trigger_down=false;       // our player is firing an automatic gun (the release is sent)
+bool fire_tried=false;              // game thread: our player's fire was called since the last trigger release (a pull)
 WmlGuestFunction original_fire=nullptr;
 void FireHook(WmlContext* c,uint8_t* b) {
   const uint32_t human=uint32_t(api->get_r(c,3));
@@ -3018,9 +3935,10 @@ void FireHook(WmlContext* c,uint8_t* b) {
   ++capture_hit; hit_valid=false;
   original_fire(c,b);
   --capture_hit;
+  fire_tried=true;   // (a trigger pull, counted at its release)
   // A shot re-arms the refire timer and uses a round; a call that changed
   // neither fired nothing.
-  if(!ammo || (api->read_u32(ammo+16)==rounds && api->read_u32(ammo+24)==timer)) return;
+  if(!ammo || (api->read_u32(ammo+16)==rounds && api->read_u32(ammo+24)==timer)) { ++fire_calls_idle; return; }
   const uint32_t info=api->read_u32(ammo+8);
   const int32_t w=WeaponIndex(info);
   const uint32_t type=api->read_u32(info+100);
@@ -3029,7 +3947,63 @@ void FireHook(WmlContext* c,uint8_t* b) {
   if(type==0 && hit_valid) { std::memcpy(&e.a[1],hit_point,12); e.a[4]=1; }
   QueueEvent(e);
   ++shots_sent;
+  // (round 2: more rounds than the last shot of this gun left, with no reload action sent since: another mod's
+  // no-reload filled the magazine, or a reload with no action; no reload exists to show on the other games)
+  static uint32_t last_ammo=0, last_reloads=0; static int32_t last_left=0;
+  const bool refilled=ammo==last_ammo && int32_t(rounds)>last_left && own_reload_actions==last_reloads;
+  if(refilled) ++mag_refills;
+  last_ammo=ammo; last_left=int32_t(api->read_u32(ammo+16)); last_reloads=own_reload_actions;
+  // (server-1 test, "11 shots for 6 pulls": each one with what it used, to count against the pulls)
+  static LogBudget budget;
+  if(budget.Take(MonoMs(),12)) {
+    char line[240];
+    std::snprintf(line,sizeof(line),"Our shot sent: weapon %d, rounds %d -> %d, refire timer %s, %s%s",w+1,int32_t(rounds),int32_t(api->read_u32(ammo+16)),
+                  api->read_u32(ammo+24)!=timer?"re-armed":"unchanged",api->get_lr(c)==0x824428E4u?"the game's deferred shot (gun raised first)":"from the trigger",
+                  refilled?"; the magazine was filled since the last shot with no reload action":"");
+    ProbeLog(line);
+  }
   if(type==0 && api->read_u32(info+96)!=0) auto_trigger_down=true;   // Trigger_Type burst
+}
+// 82474AB0(human): a reload of the gun in hand is asked for (the reload
+// button, an empty magazine, the trigger's release 82474738). It needs rounds
+// under the magazine size (info+104) and reserve; during a fire animation it
+// is put off (+212 0x00040000, started later by the human update); else it
+// plays the reload action by stance (8246F008) through 82444F88 and sets the
+// reload timer ammo+28. The action is what the other games get
+// (PlayActionHook, kEventAction). Round 2: what each request of this player
+// did, so a test tells "no reload was played here" from "not shown there".
+WmlGuestFunction original_reload=nullptr;
+void ReloadHook(WmlContext* c,uint8_t* b) {
+  const uint32_t human=uint32_t(api->get_r(c,3));
+  if(!human || human!=api->read_u32(0x8309ABEC) || !connected.load() || replicated_depth) { original_reload(c,b); return; }
+  const uint32_t ammo=EquippedAmmo(human), info=ammo ? api->read_u32(ammo+8) : 0;
+  const int32_t mag=info ? int32_t(api->read_u16(info+104)) : 0, before=ammo ? int32_t(api->read_u32(ammo+16)) : 0;
+  const uint32_t timer=ammo ? api->read_u32(ammo+28) : ~0u, flags=api->read_u32(human+212), sent=own_reload_actions;
+  original_reload(c,b);
+  if(!ammo || api->read_u32(info+100)>=2 || mag<1 || EquippedAmmo(human)!=ammo) return;   // (not a gun with a magazine)
+  const int32_t after=int32_t(api->read_u32(ammo+16));
+  const uint32_t timer_now=api->read_u32(ammo+28);
+  int what;
+  if(own_reload_actions!=sent) what=0;
+  else if(after>before) what=1;
+  else if(timer_now!=timer && timer_now!=~0u) what=2;
+  else if((api->read_u32(human+212)&0x00040000u) && !(flags&0x00040000u)) what=3;
+  else if(before>=mag) what=4;
+  else what=5;
+  static const char* const names[]={"started, its action sent","the magazine was filled at once and no reload played (another mod's no-reload?): none to show on the other games",
+    "started with no action (none for this stance): none to show on the other games","put off until the shot's animation ends (the game starts it then)",
+    "nothing: the magazine is full","nothing started (reloading already, no reserve, or the character's state refuses it)"};
+  // (the game asks again every update while one is put off or refused: the same answer once a second)
+  static int last_what=-1; static uint64_t last_at=0; static LogBudget budget;
+  const uint64_t now=MonoMs();
+  if(what==last_what && now-last_at<1000) return;
+  last_what=what; last_at=now;
+  ++reloads_asked; if(what==1 || what==2) ++reloads_no_anim;
+  if(budget.Take(now,6)) {
+    char line[300];
+    std::snprintf(line,sizeof(line),"Reload asked (weapon %d, rounds %d of %d, reserve %d) from %08X: %s",WeaponIndex(info)+1,before,mag,int32_t(api->read_u32(ammo+20)),api->get_lr(c),names[what]);
+    ProbeLog(line);
+  }
 }
 // 8246FD18(&hit_out, &victim_out, human, info, &origin, &end, &muzzle): one
 // pellet's ray. In our player's shot (2.2: and the host's people's, by the
@@ -3068,6 +4042,7 @@ void BulletRayHook(WmlContext* c,uint8_t* b) {
 WmlGuestFunction original_trigger_release=nullptr;
 void TriggerReleaseHook(WmlContext* c,uint8_t* b) {
   original_trigger_release(c,b);
+  if(fire_tried) { fire_tried=false; ++trigger_pulls; }
   if(!auto_trigger_down) return;
   auto_trigger_down=false;
   if(!connected.load() || replicated_depth) return;
@@ -3589,8 +4564,108 @@ uint32_t passenger_watch_car=0; uint64_t passenger_watch_since=0;  // our passen
 uint32_t SeatedIn(uint32_t car_handle,uint32_t seat);
 bool SeatClaimed(uint32_t car_handle,uint32_t seat,uint64_t now);   // (2.2.8, with the other players' characters)
 uint32_t RemoteEnteringWheel(int slot,uint64_t now);
+// A mission's script puts "the player" at the wheel (character_add_vehicle,
+// 824C9550, its request from 824C969C) after a scene that took everybody out
+// of the car: in the mission host's game that was the mission host, and every
+// mirror's script did it with its own player too (lc04: player 2 got in the
+// truck, stood beside it after the scene, the host drove). Now whoever drove
+// that car in the last minute drives on, the others get the seat they had, the
+// mission host otherwise a free one. Nobody had driven it - a car the mission
+// just made, its friend in it follows the mission host (lc10, wr08): the
+// mission host drives, and the others' scripts leave their players where they
+// are. A gunner's seat (lc09, vk06b: seat 1) stays the mission host's.
+struct SeatMemory { uint32_t owner=0, id=0; int seat=-1; uint64_t at=0; };
+std::array<SeatMemory,kSlots> seat_memory{};   // game thread: the car each player was in last, and where
+struct MissionCarPair;
+uint32_t MissionCarHostId(uint32_t own);        // (a mirror's own mission car: the mission host's it stands for, or 0)
+bool IsMissionHost(); bool MissionActive(); uint8_t MissionHost();
+extern bool mission_anyone;
+void SeatMemoryTick(uint32_t player,uint64_t now) {   // (every update)
+  for(int s=0;s<kSlots;++s) {
+    if(s==my_slot.load()) {
+      if(!Readable(player,4252)) continue;
+      const uint32_t h=api->read_u32(player+2496);
+      if(!ResolveVehicle(h) || api->read_u32(player+2500)>7) continue;
+      uint32_t owner=0; const uint32_t id=CarId(h,owner);
+      seat_memory[s]={owner,id,int(api->read_u32(player+2500)),now};
+    } else if(PlayerPose q; RemotePoseOf(s,q)) { if(q.vehicle>=0) seat_memory[s]={q.vowner,q.vid,int(q.seat),now}; }
+    else seat_memory[s]=SeatMemory{};
+  }
+}
+// The seat for this game's player, -1: none. car: where to, its copy here for a mirror.
+int ScriptSeat(uint32_t& car,uint64_t now) {
+  uint32_t owner=0, id=CarId(api->read_u32(car+68),owner);
+  const bool host=IsMissionHost();
+  if(!host) if(const uint32_t theirs=MissionCarHostId(api->read_u32(car+68))) {
+    owner=MissionHost(); id=theirs;
+    const uint32_t copy=ResolveVehicle(WorldCarLocal(uint8_t(owner),id));
+    if(!copy) return -1;
+    car=copy;
+  }
+  int wheel=-1; uint64_t newest=0;
+  auto here=[&](int s){ const SeatMemory& m=seat_memory[s]; return m.at && now<m.at+60000 && m.owner==owner && m.id==id ? m.seat : -1; };
+  for(int s=0;s<kSlots;++s) if(here(s)==0 && seat_memory[s].at>=newest+(wheel>=0 ? 1 : 0)) { wheel=s; newest=seat_memory[s].at; }
+  const int me=my_slot.load();
+  if(wheel<0) return host ? 0 : -1;
+  if(wheel==me) return 0;
+  if(const int k=here(me); k>0) return k;
+  if(!host) return -1;
+  for(int k=1;k<=3;++k) { bool taken=SeatedIn(api->read_u32(car+68),uint32_t(k))!=0; for(int s=0;s<kSlots && !taken;++s) taken=s!=me && here(s)==k; if(!taken) return k; }
+  return -1;
+}
+// Drug Trafficking (821EF998, from 821EFB14) puts its player beside the dealer, in a van with two seats. Every game ran
+// that for its own player in its own van: each van drove its own way, and one failed while another went on (test of
+// 2026-12-23). A mirror's player gets into the mission host's van instead, in the seat the mission host has there:
+// every game shows its own player in it and lets the others ride along unseen (CrowdedOut), however many they are.
+uint64_t own_exit_asked=0;                           // game thread: this player last asked to get out
+bool ride_catch_up=false;                            // game thread: bring this player beside the mission host once (SharedSeatTick)
+uint32_t shared_ride_car=0;                          // the mission host's car this player sits in that way (its handle here)
+uint64_t shared_ride_at=0;                         // asked for at (a moment passes until this player sits)
+void SeatUnbook(uint32_t car,uint32_t seat);
+bool SeatOwnPlayer(GuestScratch& scratch,uint32_t player,uint32_t car,uint32_t seat);
+uint32_t FindCar(uint32_t owner,uint32_t id);
+uint32_t OccupantHandle(uint32_t vehicle,uint32_t seat);
+uint32_t WorldCarId(uint32_t handle);
+int WorldCarDriver(uint32_t handle);
+uint64_t shared_seat_since=0, shared_seat_next=0;   // game thread: 0 = nothing asked
+void SharedSeatTick(GuestScratch& scratch,uint32_t player,uint64_t now);
+bool MissionNamed(const char* part);
+// Escort ("lc_escort01", ...): the girl and her client ride in the back of the mission host's car, so nobody else may take
+// those seats: every other player gets in beside the driver, all in that one seat (CrowdedOut).
+bool EscortRuns() { return MissionNamed("escort"); }
+bool MissionNamed(const char* part) {   // (part of the running mission's name: "lc_escort01", "tss_demo_derby")
+  const uint32_t m=api->read_u32(0x82B3106C);
+  if(!mission_anyone || !m || !Readable(m,36) || !MissionActive()) return false;
+  char n[33]{}; for(unsigned i=0;i<32;++i) if(!(n[i]=char(api->read_u8(m+4+i)))) break;
+  return std::strstr(n,part)!=nullptr;
+}
+void ExplanationTick(GuestScratch& scratch,uint64_t now);
+void OwnPlayerBackTick(GuestScratch& scratch,uint32_t player,uint64_t now);
+void CarsBackTick(GuestScratch& scratch,uint32_t player,uint64_t now);
+void OwnPlayerSunkTick(GuestScratch& scratch,uint32_t player,uint64_t now);
+void ShareAims(GuestScratch& scratch,uint64_t now);
+void AiTargetHook(WmlContext* c,uint8_t* b);
+extern WmlGuestFunction original_ai_target;
+void StopFalling(uint32_t obj);
+void DerbyTick(GuestScratch& scratch,uint32_t player,uint64_t now);
 void SeatRequestHook(WmlContext* c,uint8_t* b) {
+  if(mission_anyone && connected.load() && uint32_t(api->get_lr(c))==0x821EFB14u && !replicated_depth) {
+    const uint32_t q=uint32_t(api->get_r(c,3));
+    if(Readable(q,28) && api->read_u32(q)==api->read_u32(0x8309ABEC) && api->read_u32(q+12)>=1 && mirror_mission && !IsMissionHost()) {
+      shared_seat_since=MonoMs(); shared_seat_next=0;
+      ProbeLog("Mission: its script puts the player beside the driver: into the mission host's car, in the same seat");
+      api->set_r(c,3,0); return;
+    }
+  }
   const uint32_t r=uint32_t(api->get_r(c,3));
+  if(mission_anyone && connected.load() && uint32_t(api->get_lr(c))==0x824C969Cu && !replicated_depth && Readable(r,28) && api->read_u32(r)==api->read_u32(0x8309ABEC) && api->read_u32(r+12)==0 && MissionActive() &&
+     Readable(api->read_u32(r+4),kVehicleSize) && api->read_u32(api->read_u32(r+4)+72)==5) {
+    uint32_t car=api->read_u32(r+4);
+    const int seat=ScriptSeat(car,MonoMs());
+    char line[160]; std::snprintf(line,sizeof(line),"Mission: its script puts the player at the wheel of %08X: %s",api->read_u32(car+68),seat==0 ? "this player drives" : seat>0 ? "another player drove it: this one sits beside or behind" : "another player drives: this one stays where it is"); ProbeLog(line);
+    if(seat<0) { api->set_r(c,3,0); return; }
+    api->write_u32(r+4,car); api->write_u32(r+12,uint32_t(seat));
+  }
   if(Tracing() && Readable(r,28)) if(const char* who=TraceWho(api->read_u32(r)))
     TraceLine(who,"seat-request",api->read_u32(r+8),api->read_u32(r+12),api->read_u32(r+16),api->read_u32(r+20),api->get_lr(c),true);
   const uint32_t player=api->read_u32(0x8309ABEC);
@@ -3616,12 +4691,33 @@ void SeatRequestHook(WmlContext* c,uint8_t* b) {
       if(dx*dx+dz*dz<best) { best=dx*dx+dz*dz; acar=car; }
     }
   }
+  if(mine && !acar && mission_anyone && api->read_u32(r+12)==0xFFFFFFFFu && api->read_u32(r+8)==0 && mirror_mission && !IsMissionHost()) {
+    PlayerPose q; const int h=MissionHost();   // (the mission host rides beside a driver of the game's own: back in with it, that driver isn't pulled out)
+    if(h>=0 && h<kSlots && RemotePoseOf(h,q) && q.vehicle>=0 && (q.flags&0x10) && q.seat>=1) if(const uint32_t v=FindCar(q.vowner,q.vid); v && !IsAvatarHandle(OccupantHandle(v,0))) {
+      const float dx=api->read_f32(v+20)-api->read_f32(player+20), dz=api->read_f32(v+28)-api->read_f32(player+28);
+      if(dx*dx+dz*dz<36.0f) { shared_seat_since=MonoMs(); shared_seat_next=0; api->set_r(c,3,0); return; }
+    }
+  }
+  if(mine && !acar && OwnTwinInReach(player,api->read_u32(r+4),MonoMs())) {
+    static unsigned logged=0;
+    if(logged++<20) ProbeLog("Getting in held: the car in reach is this game's own copy of a mission car, the mission host's takes its place in a moment");
+    api->set_r(c,3,0); return;
+  }
   if(acar) {
     {
       // A free passenger seat (other players may sit in the others).
       uint32_t seat=0;
       const uint64_t now=MonoMs();
+      const bool shared=EscortRuns();
+      if(shared) seat=1;
       for(uint32_t s2=1;s2<=3 && !seat;++s2) if(!SeatedIn(api->read_u32(acar+68),s2) && !SeatClaimed(api->read_u32(acar+68),s2,now)) seat=s2;
+      if(shared) {   // (another player's character in it here: out, it rides along unseen from now on)
+        const uint32_t h=api->read_u32(acar+68);
+        GuestScratch scratch(c);
+        if(const uint32_t occ=SeatedIn(h,1)) if(IsAvatarHandle(occ)) { ++replicated_depth; LeaveCarNow(scratch,ResolveHuman(occ)); --replicated_depth; }
+        SeatUnbook(acar,1);
+        shared_ride_car=h; shared_ride_at=now;
+      }
       if(!seat) {   // (2.2.8: every seat taken or being taken by players: no request, not one taking theirs)
         static unsigned logged=0;
         if(logged++<20) ProbeLog("Getting in where other players drive or get in: no free seat, request not made");
@@ -3691,11 +4787,16 @@ void ExitRequestHook(WmlContext* c,uint8_t* b) {
   const uint32_t r=uint32_t(api->get_r(c,3));
   if(Tracing() && Readable(r,36)) if(const char* who=TraceWho(api->read_u32(r)))
     TraceLine(who,"exit-request",api->read_u32(r+4),api->read_u32(r+12),api->read_u32(r+28),api->read_u32(r+32),api->get_lr(c),true);
+  if(connected.load() && !replicated_depth && Readable(r,36) && api->read_u32(r)==api->read_u32(0x8309ABEC) && shared_ride_car && MonoMs()<shared_ride_at+4000 && api->read_u32(api->read_u32(r)+2496)==shared_ride_car) {
+    static unsigned logged=0;   // (E skips a scene as well: pressed as it ended, it took the player out of the seat just given, and the van drove off without it)
+    if(logged++<20) { char line[120]; std::snprintf(line,sizeof(line),"Getting out right after the shared seat was given: not done (asked from %08X)",api->get_lr(c)); ProbeLog(line); }
+    api->set_r(c,3,0); return;
+  }
   if(connected.load() && !replicated_depth && Readable(r,36) && api->read_u32(r)==api->read_u32(0x8309ABEC)) {
     Event e{kEventExitCar,{},0};
     for(unsigned i=0;i<8;++i) e.a[i]=api->read_u32(r+4+i*4);
     QueueEvent(e);
-    own_car_move_until=MonoMs()+2500;
+    own_car_move_until=MonoMs()+2500; own_exit_asked=MonoMs();
     static unsigned logged=0;
     if(logged++<20) ProbeLog("Local exit request sent");
   }
@@ -3854,6 +4955,9 @@ bool keep_copies=true;
 extern bool debug_cars;
 std::string RiderText(uint32_t h);
 bool ListedBy(uint32_t vehicle,uint32_t human);
+unsigned DropGoneRiders(uint32_t vehicle,uint32_t gone);   // (below, with the car's own removal)
+void SeatListHook(WmlContext* c,uint8_t* b);
+extern WmlGuestFunction original_seat_list;
 void CarCheckLog(const std::string& what,uint32_t lr);
 void HumanDestroyHook(WmlContext* c,uint8_t* b) {
   const uint32_t obj=uint32_t(api->get_r(c,3));
@@ -3900,6 +5004,7 @@ void HumanDestroyHook(WmlContext* c,uint8_t* b) {
   // mod.ini debug_cars: someone removed while getting in or out of a car
   // must come off that car's list (VehicleRemoveHook's entries).
   std::string before; uint32_t listed_own=0;
+  const uint32_t riding=Readable(obj,4252) && api->read_u32(obj+2496) ? ResolveVehicle(api->read_u32(obj+2496)) : 0;
   if(debug_cars && Readable(obj,4252) && (api->read_u8(obj+2569)&0x10)) {
     before=RiderText(obj);
     const uint32_t own=ResolveVehicle(api->read_u32(obj+2496));
@@ -3909,6 +5014,7 @@ void HumanDestroyHook(WmlContext* c,uint8_t* b) {
   WorldObjectGone(obj,false,lr);   // (out of the world registry, 2.2)
   original_human_destroy(c,b);
   if(listed_own && ListedBy(listed_own,obj)) CarCheckLog("removed "+before+", but its car still lists it",lr);
+  if(riding && Readable(riding,kVehicleSize) && api->read_u32(riding+72)==5 && ListedBy(riding,obj) && (api->read_u32(obj+68)==0 || (api->read_u32(obj+120)&0xC0000000u))) DropGoneRiders(riding,obj);
 }
 // 82575438(car, entering human, occupant): gets the occupant out of the
 // seat the human is getting into. Players never pull each other out: the one
@@ -4013,6 +5119,7 @@ extern WmlGuestFunction original_anim_file;
 void InstallEventHooks() {
   InstallBodyGuard();
   api->hook(0x8245CB28,ItemUseHook,&original_item_use);
+  api->hook(0x825570C8,SeatListHook,&original_seat_list);
   api->hook(0x824090E8,ItemTouchHook,&original_item_touch);   // (2.2.19: dropped items)
   api->hook(0x82499988,MoverLooseHook,&original_mover_loose);   // (2.2.20: level props knocked over)
   api->hook(0x824982E8,MoverDamageHook,&original_mover_damage);
@@ -4079,6 +5186,8 @@ void InstallEventHooks() {
   api->hook(0x82441308,StateHook,&original_state);
   api->hook(0x82454A30,MeleeHitHook,&original_melee_hit);
   api->hook(0x82470A50,FireHook,&original_fire);
+  api->hook(0x82474AB0,ReloadHook,&original_reload);   // (round 2: logged only)
+  api->hook(0x82443DD8,JumpHook,&original_jump);       // (round 2: the caller of this player's jump, logged only)
   api->hook(0x824581C8,BulletHitHook,&original_bullet_hit);
   api->hook(0x82132BA8,BloodSprayHook,&original_blood_spray);
   api->hook(0x82403C38,EffectAddHook,&original_effect_add);
@@ -4742,6 +5851,7 @@ struct Remote {
   char made_model[64]{}; uint64_t remade_at=0;              // (review_bandwidth M1) their model when the character was made; made again (at most every 5 s) when a WAP1 brings another
   bool their_model=false;                                   // (3.0) made with the model they use (not kFallbackModel): their look block fits it
   uint64_t cutscene_seen=0; bool cut_hidden=false;
+  uint32_t crowd_car=0; uint64_t crowd_next=0, crowd_keep=0;              // rides along unseen in this car (no seat of it free here), asked again at
   std::vector<uint8_t> applied_look; uint32_t look_handle=0;
   // Clothes: dressing again happens over several updates.
   std::vector<uint8_t> applied_worn, pending_worn;
@@ -4764,6 +5874,11 @@ struct Remote {
   coopclothing::Tier clothing_tier=coopclothing::kFull;
   uint64_t clothing_extras=0, clothing_far=0, clothing_short=0, next_outfit_change=0;
   bool pool_redress=false;
+  // Torso and legs first: what its last dressing put on (category bits), its
+  // torso and legs (clothing.h Essential), when that dressing was, and what of
+  // it the game didn't put on (no node for it 3 s later: ClothingPoolTick; no
+  // component is held for those, ClothingBaseReserve).
+  uint64_t clothing_on=0, clothing_ess=0, clothing_refused=0, refused_logged=0, dressed_at=0;
   // A far player's way back into its full outfit that came up short waits
   // upgrade_hold (doubled each time, coopclothing::NextUpgradeHold) for the next.
   bool clothing_upgrading=false;
@@ -4771,12 +5886,47 @@ struct Remote {
   // 3.0, dressing by difference (clothing pool): this dressing goes by
   // difference (the plan made at its take-off, its fit, and what of it goes
   // on); full_dress: the next one takes everything off (the clothes check,
-  // the colours); diff_failed_for: the outfit whose difference the game
-  // didn't take (dressed in full once); plan_kept: step 0 made the plan
-  // (diff_on, diff_fit) for the outfit plan_for, so step 2 uses it even when
-  // it goes in full.
+  // the colours); plan_kept: step 0 made the plan (diff_on, diff_fit) for the
+  // outfit plan_for, so step 2 uses it even when it goes in full.
   bool by_diff=false, full_dress=false, plan_kept=false;
-  std::vector<uint8_t> diff_on, diff_wear, diff_failed_for, plan_for; coopclothing::Fit diff_fit;
+  std::vector<uint8_t> diff_on, diff_wear, plan_for; coopclothing::Fit diff_fit;
+  // Round 2: step 3 of a dressing waits for the game's queue to run the wear
+  // (clothing.h WearSettled), then takes off what the new plan dropped
+  // (diff_off) and notes what really went on. wear_pass: the update the wear
+  // was asked in (wear_at: when); wear_ok: 8248DE28 read the whole list.
+  std::vector<uint32_t> diff_off; uint32_t wear_pass=0; uint64_t wear_at=0; bool wear_ok=true;
+  // The wear options found for items the game left off as sent (their 4
+  // bytes with the option that goes on), for the outfit wear_swaps_for; each
+  // item is asked about once per outfit (wear_tried: its bytes less the wear
+  // option), once per dressing (wear_checked_at), never in a loop
+  // (ClothingWearRetry).
+  std::vector<uint32_t> wear_swaps, wear_tried; std::vector<uint8_t> wear_swaps_for; uint64_t wear_checked_at=0;
+  // Bare while dressing (clothing.h BareNow): the updates of the spell under
+  // way and when it began; a first dressing kept hidden for its top or
+  // trousers (clothing.h HideBare) and since when.
+  unsigned bare_run=0; uint64_t bare_since=0;
+  bool bare_hidden=false; uint64_t bare_hidden_at=0;
+  // performance_review_2026-12-20 #1: a first dressing queued like any other
+  // (steps 1-3, not one update waiting for the loads): first_queued while it
+  // goes; first_hidden: its character hidden (with bare_hidden) until its torso
+  // and legs are loaded (clothing.h ShowFirst; first_settled: when the game's
+  // queue had run its wear); when it began, in which update, its steps' time.
+  bool first_queued=false, first_hidden=false;
+  uint64_t first_started=0, first_settled=0; uint32_t first_pass=0; double first_ms=0, first_worst_ms=0;
+  // (The merged test) hidden from its character made (first_made_at) until its
+  // first dressing is shown, 20 s at most (clothing.h ShowFirstNow); once shown
+  // (first_spell_over) it isn't hidden again for that until a new character.
+  // bare_undressed: the bare spell under way is one before its first dressing.
+  uint64_t first_made_at=0; bool first_spell_over=false, bare_undressed=false;
+  // #2: a retry for room under way (ClothingPoolTick: no free component in
+  // what it lacked), what it lacked and how many items went on before it, and
+  // the hold after one that put nothing more on (clothing.h NextRoomHold).
+  bool clothing_room_retry=false; uint64_t room_lacking_before=0; unsigned room_kept_before=0; uint64_t room_hold=0, room_after=0;
+  // #6: dressed with its small extras off for the distance (clothing.h
+  // DetailFar; the plans follow it, ClothingPoolTick changes it), and what its
+  // last dressing left off for that.
+  bool clothing_detail_far=false; uint64_t clothing_detail=0;
+  bool lost_put_back=false;   // the dressing asked for puts back pieces the clothes check found gone (by difference)
   // 12-player fixes: the items its slot listed right after the last dressing
   // (-1: not dressed by the pool; the clothes check expects these, not the
   // plan's count: the game drops some and the slot's list never shrinks), the
@@ -4853,6 +6003,7 @@ float AvatarDistance(uint32_t obj) {
 // 3.0 clothing pool: memory counts as short for a minute after a character
 // was last left without something for lack of a component.
 uint64_t clothing_short_at=0;
+unsigned clothing_room_gained=0, clothing_room_held=0;   // retries for room that put something on / nothing (performance_review_2026-12-20 #2)
 bool ClothingShort(uint64_t now) { return clothing_short_at && now-clothing_short_at<coopclothing::kShortHoldMs; }
 // What a dressing put on (the plan's fit), kept for the clothes check and
 // ClothingPoolTick. listed: what the slot lists right after it (the clothes
@@ -4864,12 +6015,13 @@ void ClothingNoteFit(Remote& r,const coopclothing::Fit& fit,const std::vector<ui
   if(!r.put_on.empty() && !on.empty() && on[0]<r.put_on[0]) ++clothing_epoch;
   r.put_on=on; r.listed=int(listed);
   r.clothing_extras=fit.extras; r.clothing_far=fit.distant; r.clothing_short=fit.lacking;
+  r.clothing_on=fit.on; r.clothing_ess=fit.essential; r.clothing_refused=0; r.dressed_at=now;
   r.next_outfit_change=now+coopclothing::kSwapMs;
   r.dress_epoch=clothing_epoch;
   // (The game dropped a base-layer item it was given while others were left
   // off: the hat-wear hair without its hat. They are its base layer now, for
   // this outfit.)
-  if(r.pending_worn!=r.promoted_for) { r.clothing_promoted=0; r.promoted_for=r.pending_worn; }
+  if(r.pending_worn!=r.promoted_for) { r.clothing_promoted=0; r.promoted_for=r.pending_worn; r.room_hold=0; r.room_after=0; }   // (a new outfit: no room hold of the last one's)
   const uint64_t promoted=coopclothing::Promote(r.clothing_promoted,clothing_dropped,fit.lacking|fit.distant);
   if(promoted!=r.clothing_promoted) {
     static unsigned logged=0;
@@ -4893,6 +6045,24 @@ void ClothingNoteFit(Remote& r,const coopclothing::Fit& fit,const std::vector<ui
     r.upgrade_hold=coopclothing::NextUpgradeHold(r.upgrade_hold,fit.left_short!=0);
     r.upgrade_after=now+r.upgrade_hold;
   }
+  r.clothing_detail=fit.detail;
+  // (performance_review_2026-12-20 #2) A retry for room after which nothing it
+  // lacked went on: no retry for room for a minute, doubled each time (and not
+  // before memory changes, its epoch); one that put something on clears it.
+  if(r.clothing_room_retry) {
+    r.clothing_room_retry=false;
+    const bool gained=coopclothing::RoomGained(r.room_lacking_before,r.room_kept_before,fit);
+    r.room_hold=coopclothing::NextRoomHold(r.room_hold,gained);
+    r.room_after=now+r.room_hold;
+    ++(gained ? clothing_room_gained : clothing_room_held);
+    static unsigned logged=0;
+    if(!gained && logged++<60) {
+      char line[400];
+      std::snprintf(line,sizeof(line),"%s clothing: dressed again for room, but nothing it lacked went on (%s still off for memory): no retry for room for %u s, and not before memory changes",
+                    r.tag,ClothingCategoryList(fit.lacking).c_str(),unsigned(r.room_hold/1000));
+      ProbeLog(line);
+    }
+  }
 }
 // The base-layer items the other players here (all but except) wear that hold
 // no component, per category: ClothingPlan grows these before anyone's hat.
@@ -4900,9 +6070,16 @@ void ClothingNoteFit(Remote& r,const coopclothing::Fit& fit,const std::vector<ui
 // (beyond 60 m, or just joined: its last outfit received; review_clothing12
 // M6), else the memory went into earlier players' hats before it came close.
 // Returns the players here whose outfit hasn't come yet (the headroom).
+// reserve holds kReserveSlots counts: the second half is the part of the first
+// that is a player's torso or legs (clothing.h Essential), which a plan grows
+// before its own hair or shoes. An item the game didn't put on at that
+// player's last dressing (clothing_refused: a hat-wear hair without its hat,
+// a wear option the game won't take) holds no component and asks for none:
+// in the 11-player test up to 6 overshirt components (3.5 MB) stood free for
+// shirts the game had left off.
 unsigned ClothingBaseReserve(const Remote* except,uint16_t* reserve) {
   using namespace coopclothing;
-  std::fill(reserve,reserve+kCategories,uint16_t(0));
+  std::fill(reserve,reserve+kReserveSlots,uint16_t(0));
   unsigned unknown=0;
   const uint8_t me=my_slot.load();
   for(int s=0;s<kSlots;++s) {
@@ -4915,12 +6092,17 @@ unsigned ClothingBaseReserve(const Remote* except,uint16_t* reserve) {
     if(worn.empty() || worn.size()!=1u+4u*worn[0]) { ++unknown; continue; }
     const uint64_t promoted=worn==r.promoted_for ? r.clothing_promoted : 0;   // (this outfit's: review L3)
     uint16_t want[kCategories]{}, held[kCategories]{};
-    for(unsigned i=0;i<worn[0];++i) {
-      const int c=WornItemCategory(uint32_t(worn[1+4*i])<<24|uint32_t(worn[2+4*i])<<16|uint32_t(worn[3+4*i])<<8|worn[4+4*i]);
-      if(c>=0 && c<kCategories && BaseFor(c,promoted) && ClothingGrowable(c)) ++want[c];
-    }
+    std::vector<int> cats(worn[0]);
+    for(unsigned i=0;i<worn[0];++i) cats[i]=WornItemCategory(uint32_t(worn[1+4*i])<<24|uint32_t(worn[2+4*i])<<16|uint32_t(worn[3+4*i])<<8|worn[4+4*i]);
+    const uint64_t essential=clothing_core_first ? Essential(cats.data(),worn[0]) : 0;
+    const uint64_t refused=obj && worn==r.applied_worn ? r.clothing_refused : 0;
+    for(const int c:cats)
+      if(c>=0 && c<kCategories && BaseFor(c,promoted|essential) && ClothingGrowable(c) && !(refused&Bit(c))) ++want[c];
     if(obj) ClothingHeld(api->read_u32(obj+4484),held);
-    for(int c=0;c<kCategories;++c) if(want[c]>held[c]) reserve[c]=uint16_t(reserve[c]+want[c]-held[c]);
+    for(int c=0;c<kCategories;++c) if(want[c]>held[c]) {
+      reserve[c]=uint16_t(reserve[c]+want[c]-held[c]);
+      if(essential&Bit(c)) reserve[kCategories+c]=uint16_t(reserve[kCategories+c]+want[c]-held[c]);
+    }
   }
   return unknown;
 }
@@ -5070,6 +6252,36 @@ uint64_t ClothingCoopExtras() {
   for(int c=0;c<coopclothing::kCategories;++c) if(!clothing_given[c].empty() && !coopclothing::BaseLayer(c)) bits|=coopclothing::Bit(c);
   return bits;
 }
+// Torso and legs first: would this record's items outside `keep` (its own
+// torso and legs), taken off, give a player here the top or trousers it lacks
+// (lacking)? Yes when one of them is in a lacked category (its component is
+// then free for it as it is), or when the buffers of its co-op components,
+// back among the spares (merged with their neighbours, clothing.h SpareAdd)
+// or at an arena's tail, hold a buffer of a lacked category. Nobody's hair
+// and shoes come off for memory that fits nothing.
+bool ClothingTakeHelps(uint32_t custom,uint64_t keep,uint64_t lacking) {
+  using namespace coopclothing;
+  if(!Readable(custom,12)) return false;
+  std::vector<Spare> spares=clothing_spare;
+  std::vector<Arena> arenas=clothing_arenas;
+  unsigned freed=0;
+  const uint32_t head=api->read_u32(custom);
+  uint32_t node=head;
+  for(unsigned n=0;node && n<64 && Readable(node,24);++n) {
+    const uint32_t item=api->read_u32(node), comp=api->read_u32(node+12);
+    const uint32_t c=Readable(item,36) ? api->read_u32(item+32) : 99;
+    if(c<uint32_t(kCategories) && !(keep&Bit(int(c))) && comp && Readable(comp,144) && (api->read_u8(comp+132)&0x50)) {
+      if(lacking&Bit(int(c))) return true;
+      for(const ClothingGiven& g:clothing_given[c]) if(g.comp==comp && api->read_u32(comp+12)==g.buffer) { SpareAdd(spares,arenas,{g.buffer,g.bytes}); ++freed; break; }
+    }
+    node=api->read_u32(node+16);
+    if(node==head) break;
+  }
+  if(!freed) return false;
+  for(int c=0;c<kCategories;++c)
+    if((lacking&Bit(c)) && ClothingGrowable(c) && BufferRoom(spares,arenas,BufferBytes(api->read_u32(kClothingCategories+c*36+12)))) return true;
+  return false;
+}
 // After a session (all other players' characters gone): for 30 s, everything
 // co-op allocated that nothing uses goes back (ClothingGiveBack); what is
 // still worn, or taken by the game meanwhile, is kept for the next session
@@ -5127,7 +6339,7 @@ void ClothingSessionStart() {
   clothing_release_armed=true;
   clothing_memory_low=false;   // (the first readings say again: review_clothing_release R2)
   clothing_short_at=0;
-  clothing_base_pressure=false;
+  clothing_base_pressure=clothing_core_pressure=false;
   clothing_next_dress=clothing_next_pool=0;
   ++clothing_epoch;
   clothing_item_category.clear(); clothing_item_piece.clear();
@@ -5217,6 +6429,7 @@ bool PlayerGettingIn(uint32_t car_handle,uint64_t now) {
 // crashed a moment later - both crashes in the 0.99 test were at a removal).
 void FreeHeldTrack(Remote& r,uint32_t obj);   // (3.0, emote_sets: with the poses)
 void EndEmoteSet(GuestScratch* scratch,Remote& r,uint32_t obj,const char* why);
+void HandFollowersOn(GuestScratch& scratch,uint32_t leader);   // (mission_anyone, with the missions)
 void DestroyAvatar(GuestScratch& scratch,Remote& r) {
   if(const uint32_t obj=ResolveHuman(r.avatar)) {
     if(ResolveVehicle(api->read_u32(obj+2496))) {
@@ -5232,6 +6445,7 @@ void DestroyAvatar(GuestScratch& scratch,Remote& r) {
   r.exit_ordered=0;
   r.force_remake=false;  // removed now; the next update makes a fresh one
   if(const uint32_t obj=ResolveHuman(r.avatar)) {   // (3.0: a pool character goes back with its own set and persona)
+    if(api->read_u32(obj+2096)) HandFollowersOn(scratch,obj);
     FreeHeldTrack(r,obj); EndEmoteSet(nullptr,r,obj,"the character goes");
     if(r.persona_on && api->read_u32(obj+3552)==r.persona_on) api->write_u32(obj+3552,r.persona_was);
   }
@@ -5657,6 +6871,25 @@ void WatchPassengerSeat(GuestScratch& scratch,uint64_t now) {
 
 // Returns true while a vehicle owns the character (the on-foot follower must
 // not move it then).
+// Their own game has them in a seat that somebody else holds here, and no other seat of the car is free: they ride
+// along unseen, at the car's own place (their name and their shots still show).
+unsigned CarSeats(uint32_t v) { const int32_t n=int32_t(api->read_u32(v+46448)); return n<1 ? 8u : std::min(uint32_t(n),8u); }
+// kept: they ride so already. tries: another seat was tried and refused that often (the count says nothing about a van's
+// back, where nobody can sit). With a driver of the game's own nobody is moved to another seat: all in the one it gave them.
+bool CrowdedOut(uint32_t target,uint32_t handle,uint32_t seat,uint32_t avatar_handle,uint32_t me,bool kept,unsigned tries) {
+  if(!seat) return false;   // (the wheel has its own rules)
+  const uint32_t occ=SeatedIn(handle,seat);
+  if(!occ || occ==avatar_handle) return false;
+  if(kept || tries>=3 || shared_ride_car==handle || EscortRuns()) return true;
+  if(const uint32_t d=SeatedIn(handle,0); d && d!=me && !IsAvatarHandle(d)) return true;
+  for(uint32_t s=1;s<CarSeats(target);++s) { const uint32_t o=SeatedIn(handle,s); if(!o || o==avatar_handle) return false; }
+  return true;
+}
+void CrowdShow(GuestScratch& scratch,Remote& r,uint32_t avatar) {
+  if(!r.crowd_car) return;
+  r.crowd_car=0; r.crowd_next=0;
+  if(!r.cut_hidden) SetCharacterHidden(scratch,avatar,false);
+}
 bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const PlayerPose& p,uint64_t now) {
   RemoteCar& car=r.car;
   // Getting in here stops at the door: the enter task (+2556 = 3) waits in
@@ -5681,6 +6914,7 @@ bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const Playe
   const uint32_t avatar_car=api->read_u32(avatar+2496);
   const bool avatar_in=ResolveVehicle(avatar_car)!=0;
   const bool sitting=p.vehicle>=0 && (p.flags&0x10);
+  if(!sitting || p.seat==0) CrowdShow(scratch,r,avatar);
   if(!sitting) {
     // Still getting in there: the character follows them on foot (their
     // car actions play on it) and is put in the seat once they sit.
@@ -5822,6 +7056,36 @@ bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const Playe
     }
   }
   SetRideAlong(avatar,want_seat==0 && avatar_car==target_handle);
+  // They ride in a car of their own game that the game's own driver drives. With this player in the copy, or a copy the
+  // world stream doesn't carry, nothing else steers it here (it stood where it was made, up to 327 m behind). Its place is
+  // in their pose, as for a car they drive.
+  if(mission_anyone && want_seat>0 && int(p.vowner)==their_slot && (shared_seat_since || shared_ride_car==target_handle || !WorldCarId(target_handle) || WorldCarDriver(target_handle)==their_slot)) {
+    const uint32_t d=OccupantHandle(target,0);
+    if((!d || !IsAvatarHandle(d)) && !local_driving && !WatchImpact(target,car.impact,id,now)) { FollowVehicle(scratch,car,target,p,now); AfterSteer(target,car.impact); }
+  }
+  if(mission_anyone && want_seat>0) {
+    if(r.crowd_car!=target_handle || now>=r.crowd_next) {
+      const bool full=(shared_seat_since && their_slot==MissionHost()) || (avatar_car!=target_handle && CrowdedOut(target,target_handle,want_seat,api->read_u32(avatar+68),api->read_u32(player+68),r.crowd_car==target_handle && now<r.crowd_keep,car.enter_tries));
+      if(full && car.enter_tries>=3) r.crowd_keep=now+15000;   // (no other seat could be had: asked again after a while)
+      r.crowd_next=now+500;
+      if(!full) CrowdShow(scratch,r,avatar);
+      else if(r.crowd_car!=target_handle) {
+        if(avatar_in) { ++replicated_depth; LeaveCarNow(scratch,avatar); --replicated_depth; }
+        r.crowd_car=target_handle;
+        static unsigned logged=0;
+        if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"%s: seat %u of %08X (%u seats) is taken here: rides along unseen",r.tag,want_seat,target_handle,CarSeats(target)); ProbeLog(line); }
+      }
+    }
+    if(r.crowd_car==target_handle) {
+      SetCharacterHidden(scratch,avatar,true);   // (a character made again meanwhile too)
+      const uint32_t data=scratch.data(), pos=data+1300, matrix=data+1316;
+      for(unsigned i=0;i<3;++i) api->write_f32(pos+i*4,api->read_f32(target+20+i*4));
+      for(unsigned i=0;i<9;++i) api->write_f32(matrix+i*4,api->read_f32(target+32+i*4));
+      MoveHuman(scratch,avatar,pos,matrix,0,false);
+      car.enter_tries=0;
+      return true;
+    }
+  }
   // Their own enter is replayed here (kEventEnterCar), and a replayed exit
   // must not be undone while their game still shows them seated: the pose
   // only moves the character when neither did it.
@@ -5835,8 +7099,10 @@ bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const Playe
       // undone and retried every second, each time remaking the copies.
       // Seated once they're close again; the car itself keeps following.
       const float fx=api->read_f32(target+20)-api->read_f32(player+20), fz=api->read_f32(target+28)-api->read_f32(player+28);
-      if(fx*fx+fz*fz<150.0f*150.0f) return true;
-      car.next_enter=now+1000;
+      // (Nor one that isn't in the world here: every seat of it is refused, and after 5 refusals the character was made
+      // again, over and over: 40 to 100 times in LC04. CarsBackTick brings it in.)
+      if(fx*fx+fz*fz<150.0f*150.0f && (api->read_u32(target+120)&0x04000000u)) return true;
+      car.next_enter=now+500;
       return false; }()) {
       // Someone else sits in that seat here. Only a pulled-out traffic
       // driver (a copy, the driver's seat) is removed; anyone else - a
@@ -5846,6 +7112,21 @@ bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const Playe
       // finished).
       uint32_t seat=want_seat;
       const uint32_t me_h=api->read_u32(player+68), av_h=api->read_u32(avatar+68);
+      // (Three players and more) Another player's character in it whose own game has that player in another seat:
+      // two got in at once, this game heard the one who gave way first and seated the two the wrong way round, and
+      // each kept the other's seat for good (the car then followed nobody). Out of it, for the one whose seat it is.
+      if(const uint32_t occ=SeatedIn(target_handle,seat)) if(occ!=av_h && occ!=me_h && IsAvatarHandle(occ)) {
+        const uint32_t oo=ResolveHuman(occ); const int os=AvatarSlotOf(oo);
+        PlayerPose q;
+        if(os>=0 && RemotePoseOf(os,q) && q.vehicle>=0 && ((q.seat==0 && local_driving) ? 1u : q.seat)!=seat && FindCar(q.vowner,q.vid)==target) {
+          ++replicated_depth;
+          LeaveCarNow(scratch,oo);
+          if(api->read_u32(avatar+2496)==target_handle) LeaveCarNow(scratch,avatar);
+          --replicated_depth;
+          static unsigned logged=0;
+          if(logged++<20) { char line[180]; std::snprintf(line,sizeof(line),"Seat %u in %08X: held here by slot %d, whose own game has it in seat %u: given to slot %d",seat,target_handle,os,q.seat,their_slot); ProbeLog(line); }
+        }
+      }
       if(const uint32_t occ=SeatedIn(target_handle,seat)) if(occ!=av_h && (occ==me_h || ResolveHuman(occ))) {
         if(occ==me_h && seat!=0 && mine>their_slot) {
           // Both games seated their own player in this passenger seat: the
@@ -5853,8 +7134,15 @@ bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const Playe
           if(now>=car.next_swap) {
             car.next_swap=now+1000;
             uint32_t s3=0;
-            for(uint32_t s2=1;s2<=3 && !s3;++s2) if(s2!=seat && !SeatedIn(target_handle,s2)) s3=s2;
-            if(!(s3 && SeatInVehicle(scratch,player,target,s3,false))) car.next_swap=now+5000;
+            for(uint32_t s2=1;s2<=3 && s2<CarSeats(target) && !s3;++s2) if(s2!=seat && !SeatedIn(target_handle,s2)) s3=s2;
+            // (Asked with this player still in the other seat, and with the flag that refuses it while the wheel is held, it
+            // never worked: the other one stood through the car's front instead, test with three players, 2026-12-23.)
+            const uint32_t from=api->read_u32(player+2500);
+            bool moved=s3 && SeatOwnPlayer(scratch,player,target,s3);
+            if(s3 && !moved) SeatOwnPlayer(scratch,player,target,from);   // (back where it sat)
+            if(!moved) { car.next_swap=now+5000; car.enter_tries=3; }   // (no other seat to be had: both in this one, see CrowdedOut)
+            static unsigned logged=0;
+            if(logged++<20) { char line[140]; std::snprintf(line,sizeof(line),"Two players in seat %u of %08X: this one %s",seat,target_handle,moved ? "moves to another seat" : "stays, the other rides along unseen"); ProbeLog(line); }
           }
           car.next_enter=now+200;
           return true;
@@ -5864,7 +7152,7 @@ bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const Playe
           ProbeLog("Driver still in the seat the other player took: removed");
         } else {
           seat=~0u;
-          for(uint32_t s2=1;s2<6 && seat==~0u;++s2) {
+          for(uint32_t s2=1;s2<6 && s2<CarSeats(target) && seat==~0u;++s2) {
             const uint32_t o2=SeatedIn(target_handle,s2);
             if(!o2 || o2==av_h) seat=s2;
           }
@@ -5874,6 +7162,7 @@ bool UpdateRemoteCar(GuestScratch& scratch,Remote& r,uint32_t avatar,const Playe
       }
       if(seat==~0u) { car.next_enter=now+2000; return true; }
       if(seat!=want_seat && api->read_u32(avatar+2496)==target_handle) { car.next_enter=now+2000; return true; }  // already sits in the car
+      SeatUnbook(target,seat);   // (booked still for another player's character that isn't in it: 11 rounds of refusals, the hour of 2026-12-23)
       const bool ok=SeatInVehicle(scratch,avatar,target,seat,false);
       ++car.enter_tries; car.next_enter=now+(ok?1000:500);   // 2.1.1: every 500 ms (was 1-6 s)
       char line[160]; std::snprintf(line,sizeof(line),"%s: seat %u in %08X %s (try %u)",r.tag,want_seat,target_handle,ok?"ok":"refused",car.enter_tries); ProbeLog(line);
@@ -6557,6 +7846,7 @@ float name_tag_m=150.0f;      // mod.ini name_tag_m
 std::string SlotName(int slot);
 std::string EosDisplayName();
 unsigned tags_drawn=0, tags_culled=0, tag_calls_failed=0;
+char server_name[32]{};         // (game thread: the dedicated server's name, empty with a player as the session host)
 char tag_names[kSlots][32]{};   // (game thread: printable ASCII, refreshed once a second; this game's own slot: its own name, for the player list)
 WmlGuestFunction original_hud=nullptr;
 std::string own_session_name;   // (pose_mutex) what this game sent as its name at the session's start (review_final_area L5: read once, not from its file every 10 s)
@@ -6571,59 +7861,124 @@ void RefreshTagNames(uint64_t now) {
     size_t k=0; for(char ch:n) { if(k>=sizeof(tag_names[s])-1) break; tag_names[s][k++]=(ch>=32 && ch<127) ? ch : '?'; }
     tag_names[s][k]=0;
   }
+  // (A dedicated server: its name, for the player list's title; no player's row.)
+  const std::string sv=host_dedicated.load() ? SlotName(SessionHost()) : std::string();
+  size_t k=0; for(char ch:sv) { if(k>=sizeof(server_name)-1) break; server_name[k++]=(ch>=32 && ch<127) ? ch : '?'; }
+  server_name[k]=0;
 }
+// Server test 1 (11 players at one corner: "Bot4Bot3", a name under another):
+// the tags are drawn nearest first, and one whose rectangle would cover a
+// nearer one's goes up over it (name_tag_stack; it glides there, about 80 ms,
+// and the order only changes when a distance moved 0.75 m, so two players side
+// by side don't swap every frame). Past 25 m a tag shrinks, to 0.75 x the HUD
+// scale at 100 m (the player list's small text). name_tag_max: the nearest
+// that many on screen. A dozen rectangles a frame: no cost to speak of.
+int name_tag_max=12;          // mod.ini name_tag_max
+bool name_tag_stack=true;     // mod.ini name_tag_stack
+unsigned tags_stacked=0, tags_over_max=0;
 void DrawNameTags(GuestScratch& scratch,float hud) {
-  RefreshTagNames(MonoMs());
+  const uint64_t now=MonoMs();
+  RefreshTagNames(now);
   const uint32_t me=api->read_u32(0x8309ABEC);
   if(!Readable(me,4252) || api->read_u32(me+508)==8) return;   // (dead, as MP: no tags)
   const float ex=api->read_f32(0x827D9778+44), ey=api->read_f32(0x827D9778+48), ez=api->read_f32(0x827D9778+52);
   const uint32_t font_outline=api->read_u32(0x827D6D20), font=api->read_u32(0x827D6D1C);
-  const float scale=0.87f*HudScale();
+  const float ui=HudScale(), scale=0.87f*ui;
   const uint32_t d=scratch.data(), pos=d, sx=d+16, sy=d+20, sz=d+24, w=d+32, h=d+36, text=d+64;
-  bool coloured=false;
-  for(int s=0;s<kSlots && tag_calls_failed<3;++s) {
+  // Who is in range, nearest first.
+  struct Tag { int s; float key, dist, p[3], lift; };
+  Tag tags[kSlots]; int n=0;
+  static float tag_key[kSlots]{};
+  for(int s=0;s<kSlots;++s) {
     if(s==int(my_slot.load()) || !Present(s) || !tag_names[s][0]) continue;
     const uint32_t obj=AvatarObjOf(s);
-    if(!obj || !Readable(obj,4252) || (api->read_u32(obj+120)&0x08000000u)) continue;   // (none here, or hidden)
-    float p[3]; for(int i=0;i<3;++i) p[i]=api->read_f32(obj+20+4*i);
-    float lift=2.15f;   // (over the head: MP's 1.8 m sat on it)
-    if(const uint32_t car=ResolveVehicle(api->read_u32(obj+2496))) { for(int i=0;i<3;++i) p[i]=api->read_f32(car+20+4*i); lift=1.4f+0.35f*float(api->read_u32(obj+2500)&3); }   // (one line per seat)
-    const float dx=p[0]-ex, dy=p[1]-ey, dz=p[2]-ez, dist=std::sqrt(dx*dx+dy*dy+dz*dz);
-    if(!std::isfinite(dist) || dist>name_tag_m) { ++tags_culled; continue; }
-    const float alpha=hud*std::clamp((name_tag_m-dist)/30.0f,0.0f,1.0f)*(markers[s].down ? 0.5f : 1.0f);
+    const uint32_t unseen=remotes[s].crowd_car;   // (rides along unseen: the name stays, over the car)
+    if(!obj || !Readable(obj,4252) || (!unseen && (api->read_u32(obj+120)&0x08000000u))) continue;   // (none here, or hidden)
+    Tag t{}; t.s=s;
+    for(int i=0;i<3;++i) t.p[i]=api->read_f32(obj+20+4*i);
+    t.lift=name_tag_stack ? 1.98f : 2.15f;   // (over the head: MP's 1.8 m sat on it; 2.15 with the text's blank band under it read as far above the head from 5-10 m: seen with ten players)
+    if(const uint32_t car=ResolveVehicle(unseen ? unseen : api->read_u32(obj+2496))) { for(int i=0;i<3;++i) t.p[i]=api->read_f32(car+20+4*i); t.lift=unseen ? 1.75f : 1.4f+0.35f*float(api->read_u32(obj+2500)&3); }   // (one line per seat)
+    const float dx=t.p[0]-ex, dy=t.p[1]-ey, dz=t.p[2]-ez;
+    t.dist=std::sqrt(dx*dx+dy*dy+dz*dz);
+    if(!std::isfinite(t.dist) || t.dist>name_tag_m) { ++tags_culled; continue; }
+    if(!(std::fabs(t.dist-tag_key[s])<=0.75f)) tag_key[s]=t.dist;
+    t.key=tag_key[s];
+    tags[n++]=t;
+  }
+  std::sort(tags,tags+n,[](const Tag& a,const Tag& b) { return a.key!=b.key ? a.key<b.key : a.s<b.s; });
+  struct Box { float x0, y0, x1, y1; };
+  Box boxes[kSlots]; int placed=0, drawn=0, moved=0;
+  static float shift[kSlots]{}; static uint64_t shift_at[kSlots]{}, last=0;
+  const float glide=std::min(1.0f,float(std::min<uint64_t>(now-last,100))*0.012f), gap=3.0f*ui;
+  last=now;
+  bool coloured=false;
+  for(int i=0;i<n && tag_calls_failed<3;++i) {
+    const Tag& t=tags[i]; const int s=t.s;
+    if(drawn>=name_tag_max) { tags_over_max+=unsigned(n-i); break; }
+    const float alpha=hud*std::clamp((name_tag_m-t.dist)/30.0f,0.0f,1.0f)*(markers[s].down ? 0.5f : 1.0f);
     if(alpha<=0.01f) continue;
-    api->write_f32(pos,p[0]); api->write_f32(pos+4,p[1]+0.875f); api->write_f32(pos+8,p[2]);
+    api->write_f32(pos,t.p[0]); api->write_f32(pos+4,t.p[1]+0.875f); api->write_f32(pos+8,t.p[2]);
     scratch.ctx.r3.u64=pos; scratch.ctx.r4.u64=0; scratch.ctx.r5.u64=0; scratch.ctx.f1.f64=0.875;
     if(!scratch.Call(0x82632A00)) { if(tag_calls_failed++<3) ProbeLog("Name tags: the frustum test 82632A00 failed here"); continue; }
     if(scratch.ctx.r3.u32&0xFF) { ++tags_culled; continue; }
-    api->write_f32(pos+4,p[1]+lift);
+    api->write_f32(pos+4,t.p[1]+t.lift);
     scratch.ctx.r3.u64=pos; scratch.ctx.r4.u64=sx; scratch.ctx.r5.u64=sy; scratch.ctx.r6.u64=sz; scratch.ctx.r7.u64=0;
     if(!scratch.Call(0x82632178)) { if(tag_calls_failed++<3) ProbeLog("Name tags: the projection 82632178 failed here"); continue; }
     if(!(scratch.ctx.r3.u32&0xFF)) { ++tags_culled; continue; }
-    const char* n=tag_names[s]; uint32_t k=0;
-    for(;n[k] && k<31;++k) api->write_u16(text+2*k,uint16_t(uint8_t(n[k])));
+    const char* name=tag_names[s]; uint32_t k=0;
+    for(;name[k] && k<31;++k) api->write_u16(text+2*k,uint16_t(uint8_t(name[k])));
     api->write_u16(text+2*k,0);
     api->write_u32(w,0); api->write_u32(h,0);
     scratch.ctx.r3.u64=w; scratch.ctx.r4.u64=h; scratch.ctx.r5.u64=text; scratch.ctx.r6.u64=uint64_t(int64_t(-1)); scratch.ctx.r7.u64=font_outline;
     if(!scratch.Call(0x8264EF48)) { if(tag_calls_failed++<3) ProbeLog("Name tags: the text measure 8264EF48 failed here"); continue; }
     const float tw=float(int32_t(api->read_u32(w))), th=float(int32_t(api->read_u32(h)));   // (whole pixels: r3 the widest line, r4 the height)
-    const float x=api->read_f32(sx)-tw*scale*0.5f, y=api->read_f32(sy)-th*scale;
+    const float ts=name_tag_stack ? scale*std::clamp(1.0f-(t.dist-25.0f)*(0.14f/75.0f),0.86f,1.0f) : scale;
+    const float bw=tw*ts, bh=th*ts;
+    float x=api->read_f32(sx)-bw*0.5f;
+    if(name_tag_stack && x<4.0f) x=4.0f;   // (not cut by the left edge)
+    float y=api->read_f32(sy)-(name_tag_stack ? 0.81f*bh : bh);   // (the letters' foot on the point, not the measured box's)
+    if(name_tag_stack) {
+      // Up over every nearer tag it would cover (only ever up: each one is
+      // cleared once). The letters are the middle 0.62 of the measured height
+      // (36 for px_thinoutline's 14-pixel capitals: the line's spacing is in
+      // it), so the lines of a stack sit as close as the player list's rows.
+      const float top=0.19f*bh, bottom=0.81f*bh;
+      float ty=y;
+      for(int pass=0;pass<placed;++pass) {
+        bool hit=false;
+        for(int j=0;j<placed;++j) { const Box& o=boxes[j]; if(x<o.x1+gap && x+bw+gap>o.x0 && ty+top<o.y1 && ty+bottom>o.y0) { ty=o.y0-bottom-1.0f; hit=true; } }
+        if(!hit) break;
+      }
+      boxes[placed++]={x,ty+top,x+bw,ty+bottom};
+      const float want=ty-y;
+      if(now-shift_at[s]>500) shift[s]=want; else shift[s]+=(want-shift[s])*glide;   // (a tag new on screen starts in its place)
+      shift_at[s]=now;
+      if(want<-0.5f) { ++moved; ++tags_stacked; }
+      y+=shift[s];
+    }
     const uint8_t* col=kSlotColours[s];
     scratch.ctx.r3.u64=col[0]; scratch.ctx.r4.u64=col[1]; scratch.ctx.r5.u64=col[2]; scratch.ctx.r6.u64=255; scratch.Call(0x8263E7D8);
     scratch.ctx.r3.u64=uint32_t(alpha*255.0f); scratch.Call(0x8263E8C8);
     coloured=true;
     for(const uint32_t f:{font_outline,font}) {
       scratch.ctx.r3.u64=uint64_t(int64_t(int32_t(x))); scratch.ctx.r4.u64=uint64_t(int64_t(int32_t(y))); scratch.ctx.r5.u64=text; scratch.ctx.r6.u64=0;
-      scratch.ctx.r7.u64=f; scratch.ctx.r8.u64=0x82839AA0; scratch.ctx.f1.f64=scale;
+      scratch.ctx.r7.u64=f; scratch.ctx.r8.u64=0x82839AA0; scratch.ctx.f1.f64=ts;
       if(!scratch.Call(0x8264E988)) { if(tag_calls_failed++<3) ProbeLog("Name tags: the text draw 8264E988 failed here"); break; }
     }
-    ++tags_drawn;
+    ++tags_drawn; ++drawn;
     static bool logged=false;
-    if(!logged) { logged=true; char line[200]; std::snprintf(line,sizeof(line),"Name tags: fonts %08X / %08X, HUD scale %.2f, first tag '%s' at %.0f, %.0f (%.0f m, text %.0f x %.0f)",font_outline,font,HudScale(),n,x,y,dist,tw,th); ProbeLog(line); }
+    if(!logged) { logged=true; char line[200]; std::snprintf(line,sizeof(line),"Name tags: fonts %08X / %08X, HUD scale %.2f, first tag '%s' at %.0f, %.0f (%.0f m, text %.0f x %.0f)",font_outline,font,ui,name,x,y,t.dist,tw,th); ProbeLog(line); }
   }
   if(coloured) {
     scratch.ctx.r3.u64=255; scratch.ctx.r4.u64=255; scratch.ctx.r5.u64=255; scratch.ctx.r6.u64=255; scratch.Call(0x8263E7D8);
     scratch.ctx.r3.u64=255; scratch.Call(0x8263E8C8);
+  }
+  // (For a test: the first frames with a tag moved, 10 s apart.)
+  static unsigned stack_logs=0; static uint64_t next_stack_log=0;
+  if(moved && stack_logs<5 && now>=next_stack_log) {
+    ++stack_logs; next_stack_log=now+10000;
+    char line[200]; std::snprintf(line,sizeof(line),"Name tags: %d drawn in this frame, nearest first, %d of them moved up to clear a nearer one's (name_tag_stack = 1); %d in range (name_tag_max = %d)",drawn,moved,n,name_tag_max);
+    ProbeLog(line);
   }
 }
 // 3.0: the player list, while the player holds Back (Select; Tab on the
@@ -6737,9 +8092,9 @@ void DrawPlayerList(GuestScratch& scratch,float hud) {
   if(!ListRect(scratch,x0,y0,panel_w,panel_h,0,0,0,170.0f*hud)) return;
   ListRect(scratch,x0,y0+head_h-ui,panel_w,ui,255,255,255,40.0f*hud);
   char t[64];
-  const int cap=std::clamp(session_max.load(),n,int(kSlots));   // (3.0: the session host's max_players)
-  if(mission<kSlots && Present(mission)) std::snprintf(t,sizeof(t),"%.16s's mission  CO-OP  %d/%d",tag_names[mission],n,cap);
-  else std::snprintf(t,sizeof(t),"Free Roam  CO-OP  %d/%d",n,cap);
+  const int cap=std::clamp(session_max.load()-(server_name[0] ? 1 : 0),n,int(kSlots));   // (3.0: the session host's max_players; a dedicated server's own slot isn't a player's)
+  if(mission<kSlots && Present(mission)) std::snprintf(t,sizeof(t),"%.16s's mission  %.20s  %d/%d",tag_names[mission],server_name[0] ? server_name : "CO-OP",n,cap);
+  else std::snprintf(t,sizeof(t),"Free Roam  %.24s  %d/%d",server_name[0] ? server_name : "CO-OP",n,cap);
   ListText(scratch,t,x0+pad,y0+head_h*0.5f,scale,white,hud,false);
   {
     const float cy=y0+head_h+cols_h*0.5f, cs=0.75f*ui;
@@ -6814,7 +8169,7 @@ void HudHook(WmlContext* c,uint8_t* b) {
 // single update spent its time on (PerfUpdateText), and the heaviest single
 // step of that update (PerfNoteHeavy: a character made, a dressing).
 struct PerfSection { const char* name; double ms, update_ms; const PerfSection* parent; };
-constexpr unsigned kPerfSections=48;
+constexpr unsigned kPerfSections=64;   // (48 before the clothing parts, performance_review_2026-12-20 #3)
 PerfSection perf_sections[kPerfSections]; unsigned perf_section_count=0;
 PerfSection* perf_open=nullptr;   // (the part being timed now)
 char perf_heavy[96]=""; double perf_heavy_ms=0;   // (this update's heaviest noted step)
@@ -6836,6 +8191,24 @@ struct SectionTimer {
   }
 };
 #define PERF_SECTION(n) SectionTimer perf_timer_##__LINE__(n)
+// (PerfPart, declared above the clothing code: SectionTimer's steps by hand.)
+void* PerfPartBegin(const char* name,void*& outer) {
+  PerfSection* s=nullptr;
+  outer=perf_open;
+  for(unsigned i=0;i<perf_section_count;++i) if(perf_sections[i].name==name) { s=&perf_sections[i]; break; }
+  if(!s && perf_section_count<kPerfSections) { s=&perf_sections[perf_section_count++]; s->name=name; s->ms=0; s->update_ms=0; s->parent=perf_open; }
+  if(s) perf_open=s;
+  return s;
+}
+void PerfPartEnd(void* part,void* outer,const LARGE_INTEGER& at) {
+  if(!part) return;
+  static LARGE_INTEGER f{}; if(!f.QuadPart) QueryPerformanceFrequency(&f);
+  LARGE_INTEGER b; QueryPerformanceCounter(&b);
+  const double ms=double(b.QuadPart-at.QuadPart)*1000.0/double(f.QuadPart);
+  PerfSection* s=static_cast<PerfSection*>(part);
+  s->ms+=ms; s->update_ms+=ms;
+  perf_open=static_cast<PerfSection*>(outer);
+}
 std::string PerfSectionsText(double seconds) {
   std::vector<PerfSection> v(perf_sections,perf_sections+perf_section_count);
   std::sort(v.begin(),v.end(),[](const PerfSection& x,const PerfSection& y){return x.ms>y.ms;});
@@ -6886,6 +8259,7 @@ struct HeavyAvatarStep {
   const char* who; const char* what; uint32_t was; LARGE_INTEGER a;
   HeavyAvatarStep(const char* w,const char* step) : who(w), what(step), was(heavy_avatar_pass) { heavy_avatar_pass=avatar_pass; QueryPerformanceCounter(&a); }
   void Refused() { heavy_avatar_pass=was; what=nullptr; }   // (the game refused it at once: the turn stays free)
+  double Ms() const { LARGE_INTEGER b, f; QueryPerformanceCounter(&b); QueryPerformanceFrequency(&f); return double(b.QuadPart-a.QuadPart)*1000.0/double(f.QuadPart); }
   ~HeavyAvatarStep() {
     if(!what) return;
     LARGE_INTEGER b, f; QueryPerformanceCounter(&b); QueryPerformanceFrequency(&f);
@@ -7159,6 +8533,58 @@ bool InAnimSet(GuestScratch& scratch,uint32_t obj,uint32_t n) {
   scratch.ctx.r3.u64=api->read_u32(owner+4); scratch.ctx.r4.u64=api->read_u32(owner); scratch.ctx.r5.u64=n;
   return scratch.Call(0x82226DA8) && scratch.ctx.r3.u32!=0xFFFFFFFFu;
 }
+// ---- Taunts (the server-1 test: "taunts do not carry over") ----
+// Single player has no taunt to carry: the controls' D-pad block (8216A038 at
+// 8216A944: Taunt 1-3 = actions 598-600 through 82444F88) is skipped unless
+// the multiplayer byte 0x8370E9F6 is set, and nothing else plays 271 / 272 on
+// the player, so in co-op the D-pad played nothing on either screen. mod.ini
+// taunts = 1: co-op plays them on this player the way that block does (on
+// foot, not in a melee move, not in +508 23; r5 0, r6 1, its f1-f3 and r10):
+// D-pad up Taunt 1-3 in turn, D-pad down the compliment (272; the flip off
+// 271 when the set lacks it). The play goes to the other games as any action
+// of ours (PlayActionHook, with the set first), where the character plays it
+// when its set has it. The D-pad's own jobs (recruit, dismiss) still happen.
+// Played 60 ms after the press, and not at all when a taunt plays by then:
+// the SR Tweak Menu has D-pad taunts of its own (its "Taunts on foot", played
+// after the update through 82444F88 too, so they were always sent).
+bool taunts=true;
+std::atomic<uint8_t> taunt_key{0};   // game thread (InputHook): 1 = D-pad up, 2 = down, pressed in the world
+std::atomic<uint64_t> taunt_at{0};   // when
+void PlayOwnTaunt(GuestScratch& scratch,uint32_t player,uint64_t now) {
+  if(!taunt_key.load() || MonoMs()-taunt_at.load()<60) return;
+  const uint8_t key=taunt_key.exchange(0);
+  if(!key || !taunts || !connected.load() || api->read_u8(0x8370E9F6)) return;
+  static unsigned turn=0; static LogBudget budget;
+  const uint32_t act=api->read_u32(player+756);
+  if(TauntActionId(act)) return;   // (one plays: another mod's, or ours still)
+  const char* why=nullptr;
+  if(ResolveVehicle(api->read_u32(player+2496)) || api->read_u32(player+508)==9) why="in a car";
+  else if(api->read_u32(player+780) || api->read_u32(player+516)==8 || api->read_f32(player+1912)<=0.0f) why="down";
+  else if(api->read_u32(player+508)==23 || api->read_u32(player+1956)!=0xFFFFFFFFu) why="in a melee move";
+  else if(CutscenePlaying() || PauseMenuOpen() || MonoMs()-hud_live_at.load()>=250) why="not in the world";
+  uint32_t n=0;
+  if(!why) {
+    const uint32_t up[3]={598u+turn%3,598u+(turn+1)%3,598u+(turn+2)%3}, down[2]={272,271};
+    for(unsigned i=0;i<(key==1 ? 3u : 2u) && !n;++i) { const uint32_t a=key==1 ? up[i] : down[i]; if(InAnimSet(scratch,player,a+227)) n=a; }
+    if(!n) why="not in this character's animation set";
+  }
+  bool played=false;
+  if(n) {
+    scratch.ctx.r3.u64=player; scratch.ctx.r4.u64=n; scratch.ctx.r5.u64=0; scratch.ctx.r6.u64=1;
+    scratch.ctx.r7.u64=0; scratch.ctx.r8.u64=0; scratch.ctx.r9.u64=0; scratch.ctx.r10.u64=api->read_u32(0x820144B4);
+    scratch.ctx.f1.f64=api->read_f32(0x820875EC); scratch.ctx.f2.f64=api->read_f32(0x820875F8); scratch.ctx.f3.f64=api->read_f32(0x827AC214);
+    played=scratch.Call(0x82444F88) && scratch.ctx.r3.u32;   // (not under replicated_depth: PlayActionHook sends it)
+    if(played && key==1) turn=n-598+1;
+    if(!played) why="the game refused the action";
+  }
+  if(!played) ++taunts_refused;
+  if(budget.Take(now,6)) {
+    char line[160];
+    if(played) std::snprintf(line,sizeof(line),"Taunt: D-pad %s, action %02X playing on this player and sent",key==1?"up":"down",n);
+    else std::snprintf(line,sizeof(line),"Taunt: D-pad %s, nothing played (%s; action %d now, +508 %u)",key==1?"up":"down",why,int32_t(act),api->read_u32(player+508));
+    ProbeLog(line);
+  }
+}
 // The slot of a loaded animation by its name hash (826F6BA8's lookup), -1 if not loaded here.
 uint32_t AnimSlotOf(uint32_t hash) {
   uint32_t i=hash%10000;
@@ -7313,6 +8739,9 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
       if(now-r.appearance_wait<wait) return;
       if(!r.appearance_told) { r.appearance_told=true; char line[180]; std::snprintf(line,sizeof(line),"%s: no appearance (WAP1 %u, their pose names %u) after %u s: the character is made with what is here",r.tag,unsigned(appearance),unsigned(p.appearance),unsigned(wait/1000)); ProbeLog(line); }
     }
+    // (own_body_async) Its own body loading across frames: looked at each
+    // update (8250F3C8 only), made in the update it is in, not a second later.
+    if(r.own_body_wait && own_body_async && use_player_avatar && own_body && now<r.next_attempt && OwnBodyDefinition(scratch,NextPlayerSlot(),false)) r.next_attempt=now;
     if(MonoMs()<heavy_avatar_until || !HeavyAvatarTurn()) return;   // (another player's character first)
     if(now<r.next_attempt) return;
     r.next_attempt=now+1000;
@@ -7330,6 +8759,10 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
       if(OwnBodyBlock(scratch,now)==coopclothing::kBodyWait) return;
       if(!r.own_body_wait) r.own_body_wait=now;
       if(now-r.own_body_wait<8000) return;
+      if(own_body_async) {
+        static unsigned logged=0;
+        if(logged++<20) ProbeLog((std::string(r.tag)+": its own body model wasn't in after 8 s across frames (mod.ini own_body_async = 1): made with the shared body").c_str());
+      }
     }
     r.own_body_wait=0;
     if(use_player_avatar && p.model[0] && !std::strcmp(p.model,local_model)) {
@@ -7357,6 +8790,17 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
     r.follow.walk_logged=0;   // (its "walks here" lines: 10 per character made)
     r.next_item_check=0; r.applied_worn.clear(); r.put_on.clear(); r.listed=-1; r.pool_redress=false; r.dress_step=0; r.far_m=0; r.far_back=false;
     r.by_diff=false; r.full_dress=false; r.plan_kept=false;
+    // (performance_review_2026-12-20 #1, the merged test) A character dressed
+    // from the pool is hidden from now until its first dressing is shown, its
+    // name tag too (DrawNameTags skips a hidden one), 20 s at most: the wait for
+    // its turn (one first dressing at a time) showed it bare for up to 3.2 s.
+    r.first_queued=false; r.first_spell_over=false; r.bare_run=0;
+    r.first_hidden=r.bare_hidden=r.player_obj; r.first_made_at=now;
+    if(r.player_obj) {
+      SetCharacterHidden(scratch,obj,true);
+      static unsigned logged=0;
+      if(logged++<200) ProbeLog((std::string(r.tag)+" character hidden until its first dressing is on (20 s at most)").c_str());
+    }
     // Get-up spots where it stands (SetGetUpSpots); down at once if they lie.
     SetGetUpSpots(obj,p.pos,r.tag,"made");
     r.owner_down=false; r.getup_until=0; r.knock_check_at=0; r.stranded_since=0; r.stranded_logged=false;
@@ -7527,12 +8971,21 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
         } else r.redress_streak=0;
         r.redress_at=now;
         r.missing_for=0;
-        char line[200];
-        std::snprintf(line,sizeof(line),"%s clothing lost (record %08X, %u items listed, %u expected, %u pieces unloaded, %u taken over); dressing again",
-                      r.tag,custom,Readable(custom,12)?WornCount(custom):0,PutOnCount(r),missing-released,released);
+        // Round 2: pieces gone on the same record, with the count it should
+        // list, are put back by difference: only their nodes come off (they
+        // show nothing) and go on again, everything still loaded stays on
+        // (DressDiff's stale; the 11-player test on the Mac: each stand-in's
+        // hair never got its component at the first dressing, and 10 s later
+        // the whole outfit came off for it, 1.1 s bare). Everything off, as
+        // before, for a new record or another count, and without the pool.
+        r.lost_put_back=coopclothing::PutBackLost(clothing_pool,custom==r.dressed_record,Readable(custom,12) && WornCount(custom)==PutOnCount(r),missing);
+        char line[320];
+        std::snprintf(line,sizeof(line),"%s clothing lost (record %08X, %u items listed, %u expected, %u pieces unloaded, %u taken over: %s); %s",
+                      r.tag,custom,Readable(custom,12)?WornCount(custom):0,PutOnCount(r),missing-released,released,ClothingCategoryList(ClothingLostCategories(custom)).c_str(),
+                      r.lost_put_back ? "putting those back, the rest stays on" : "dressing again");
         DressLog(line);
         std::lock_guard lock(pose_mutex); worn=remote_in[slot].worn;
-        r.applied_worn.clear(); r.full_dress=true;   // (3.0: everything off, as before: not by difference)
+        r.applied_worn.clear(); r.full_dress=!r.lost_put_back;   // (3.0: everything off, not by difference; round 2: only for a new record or another count)
       }
     }
     // The first dressing of a new character waits for the clothing to load,
@@ -7541,7 +8994,12 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
     // Waiting inside the update right after a cutscene never returned (the
     // game froze), so nothing starts during a cutscene or while the game
     // still has clothing requests queued.
-    if(!worn.empty()) r.pending_worn=worn;
+    if(!worn.empty()) {
+      // (Round 2) Each item at the index this game's table has the sender's cut at (clothing.h CutIndex).
+      std::vector<uint16_t> cuts;
+      { std::lock_guard lock(pose_mutex); if(remote_in[slot].worn==worn) cuts=remote_in[slot].worn_cuts; }
+      r.pending_worn=ClothingByCut(worn,cuts,r.tag);
+    }
     const bool first=r.applied_worn.empty() && r.dressed_record!=api->read_u32(obj+4484);
     if(CutscenePlaying() || host_cutscene.load()) r.last_cutscene=now;
     const bool quiet=now-r.last_cutscene>10000 && ClothingQueueIdle();
@@ -7553,7 +9011,17 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
       // update; in the next one without the 300 ms wait.
       if(first && (made_now || !HeavyAvatarTurn() || (avatar_pass!=r.made_pass+1 && MonoMs()<heavy_avatar_until))) {}   // another character's turn: next update
       else if(first) {
-        HeavyAvatarStep heavy(r.tag,"first dressing");
+        // (performance_review_2026-12-20 #1) Queued like any other dressing:
+        // what the record still lists comes off (queued), steps 1-3 below wear
+        // the plan made now once the game's queue is idle, and its character is
+        // hidden from now until its torso and legs are loaded (clothing.h
+        // ShowFirst). Before, this one update waited for every item to load
+        // (8248CFC8: 92-99 ms typical, up to 461 ms, each time a player
+        // appeared). The old way with mod.ini first_dressing_queued = 0 (and for
+        // a record not readable, which DressPlayerObject refuses as before).
+        const uint32_t first_custom=api->read_u32(obj+4484);
+        const bool queued=first_dressing_queued && Readable(first_custom,12) && api->read_u32(first_custom+8)<12;
+        HeavyAvatarStep heavy(r.tag,queued ? "first dressing (planned)" : "first dressing");
         // Colours first, as multiplayer does, so the hair goes on in its colour.
         { std::vector<uint8_t> ex; { std::lock_guard lock(pose_mutex); ex=remote_in[slot].extras; }
           r.extras_at_dress.clear();
@@ -7562,23 +9030,68 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
         std::vector<uint8_t> on;
         coopclothing::Fit fit;
         if(clothing_pool) {
-          r.clothing_tier=coopclothing::PickTier(AvatarDistance(obj),r.clothing_tier,ClothingShort(now));
+          const float distance=AvatarDistance(obj);
+          r.clothing_tier=coopclothing::PickTier(distance,r.clothing_tier,ClothingShort(now));
+          r.clothing_detail_far=coopclothing::DetailFar(distance,false,clothing_detail_m);   // (#6: its small extras, from here on ClothingPoolTick's)
           // (Someone here lacks part of its base layer: only the base layer for now, the rest once memory allows: memory_fair_notes 1.)
           if(clothing_base_pressure && r.clothing_tier==coopclothing::kFull) r.clothing_tier=coopclothing::kBase;
-          uint16_t reserve[coopclothing::kCategories];
+          // (... lacks its top or trousers: only those, torso and legs first.)
+          if(clothing_core_pressure) r.clothing_tier=coopclothing::kCore;
+          uint16_t reserve[coopclothing::kReserveSlots];
           const unsigned unknown=ClothingBaseReserve(&r,reserve);
           on=ClothingPlan(scratch,api->read_u32(obj+4484),r.pending_worn.data(),unsigned(r.pending_worn.size()),r.clothing_tier,fit,r.tag,
-                          reserve,r.pending_worn==r.promoted_for ? r.clothing_promoted : 0,unknown);
+                          reserve,r.pending_worn==r.promoted_for ? r.clothing_promoted : 0,unknown,r.pending_worn==r.wear_swaps_for ? &r.wear_swaps : nullptr,
+                          ClothingDetailOff(r.clothing_detail_far));
           clothing_next_dress=now+coopclothing::kDressGapMs; ++clothing_dressings_window;
         } else on=r.pending_worn;
+        if(queued) {
+          // (Hidden since its character was made; one made earlier and not yet
+          // hidden for this is hidden from now, unless that spell is over.)
+          if(!r.first_hidden && !r.first_spell_over) { r.first_hidden=r.bare_hidden=true; r.first_made_at=now; }
+          if(r.first_hidden) SetCharacterHidden(scratch,obj,true);
+          r.bare_hidden_at=now;
+          r.bare_run=0; r.diff_off.clear();
+          // (UnwearAll's take-offs without its two waits; its commit, 8248D340,
+          // is step 1's. With the pool, nodes still holding pieces with nothing
+          // listed come off too, as DressPlayerObject did.)
+          const uint32_t cslot=api->read_u32(first_custom+8);
+          bool take_off=WornCount(first_custom)!=0;
+          if(clothing_pool && !take_off) {
+            uint16_t held[coopclothing::kCategories];
+            ClothingHeld(first_custom,held);
+            take_off=std::any_of(held,held+coopclothing::kCategories,[](uint16_t h) { return h!=0; });
+          }
+          for(uint32_t i=0;i<54 && i<api->read_u32(kSlotTables+13056+cslot*4);++i) {
+            scratch.ctx.r3.u64=first_custom; scratch.ctx.r4.u64=api->read_u32(kSlotTables+13120+cslot*1080+i*20);
+            scratch.Call(0x8248D198);
+          }
+          r.by_diff=false; r.full_dress=false; r.lost_put_back=false;
+          r.plan_kept=true; r.plan_for=r.pending_worn; r.diff_on=on; r.diff_fit=fit;
+          r.first_queued=true; r.first_started=now; r.first_pass=avatar_pass; r.first_settled=0;
+          r.dress_step=take_off ? 1 : 2; r.dress_started=now;
+          heavy_avatar_until=MonoMs()+300;
+          r.first_ms=r.first_worst_ms=heavy.Ms();
+        } else {
         const bool ok=DressPlayerObject(scratch,obj,on.data(),unsigned(on.size()),clothing_pool ? &fit : nullptr,r.tag);
         ClothingNoteFit(r,fit,on,now,WornCount(api->read_u32(obj+4484)));
         char line[140];
         std::snprintf(line,sizeof(line),"%s clothing: %zu bytes %s",r.tag,r.pending_worn.size(),ok?"worn":"not fully applied");
         DressLog(line);
+        // (Round 2) Its top or trousers left off for memory: not shown until
+        // they are on (the pool takes them from the others' extras; clothing.h
+        // HideBare), 20 s at most. A new character starts shown.
+        if(r.bare_hidden) { r.bare_hidden=false; r.first_hidden=false; r.first_spell_over=true; SetCharacterHidden(scratch,obj,false); }
+        r.bare_run=0; r.diff_off.clear();
+        if(clothing_pool && clothing_hide_bare && coopclothing::HideBare(fit.essential,fit.lacking)) {
+          SetCharacterHidden(scratch,obj,true);
+          r.bare_hidden=true; r.bare_hidden_at=now; ++clothing_hidden_bare;
+          static unsigned logged=0;
+          if(logged++<40) ProbeLog((std::string(r.tag)+" clothing: no memory yet for its "+ClothingCategoryList(fit.essential&fit.lacking)+": its character stays hidden until they are on (20 s at most; mod.ini clothing_hide_bare)").c_str());
+        }
         r.applied_worn=r.pending_worn; r.pending_worn.clear();
         r.dressed_record=api->read_u32(obj+4484);
         heavy_avatar_until=MonoMs()+300;
+        }
       } else if(HeavyAvatarTurn()) {
         const uint32_t custom=api->read_u32(obj+4484);
         const uint32_t cslot=Readable(custom,12) ? api->read_u32(custom+8) : 99;
@@ -7593,16 +9106,21 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
           // it, or not on, come off, and only what isn't on goes on (step 2).
           // The rest stays on: no bare body at each change (the Tweak Menu's
           // try-ons and presets; appearance_feedback_research 2). Everything
-          // comes off for the clothes check and the colours (full_dress), for
-          // an item not known here, and once for an outfit whose difference the
-          // game didn't take (NotWorn).
-          r.by_diff=false; r.plan_kept=false;
-          if(clothing_pool && !r.full_dress && r.listed>=0 && r.dressed_record==custom && r.pending_worn!=r.diff_failed_for) {
-            uint16_t reserve[coopclothing::kCategories];
+          // comes off for the clothes check and the colours (full_dress) and
+          // for an item not known here.
+          // Round 2: only the nodes that show nothing come off here (stale:
+          // a piece gone or taken over, worn again); what the new plan
+          // dropped comes off in step 3, once the wear has loaded, so a tier
+          // change never leaves an item of both plans off, and a shirt in
+          // another wear option replaces the old one (clothing.h DressDiff).
+          r.by_diff=false; r.plan_kept=false; r.diff_off.clear();
+          if(clothing_pool && !r.full_dress && r.listed>=0 && r.dressed_record==custom) {
+            uint16_t reserve[coopclothing::kReserveSlots];
             const unsigned unknown=ClothingBaseReserve(&r,reserve);
             coopclothing::Fit fit;
             std::vector<uint8_t> on=ClothingPlan(scratch,custom,r.pending_worn.data(),unsigned(r.pending_worn.size()),r.clothing_tier,fit,r.tag,
-                                                 reserve,r.pending_worn==r.promoted_for ? r.clothing_promoted : 0,unknown);
+                                                 reserve,r.pending_worn==r.promoted_for ? r.clothing_promoted : 0,unknown,r.pending_worn==r.wear_swaps_for ? &r.wear_swaps : nullptr,
+                                                 ClothingDetailOff(r.clothing_detail_far));
             std::vector<uint32_t> pieces;
             if(!on.empty() && on.size()==1u+4u*on[0])
               for(unsigned i=0;i<on[0];++i) pieces.push_back(WornItemPiece(uint32_t(on[1+4*i])<<24|uint32_t(on[2+4*i])<<16|uint32_t(on[3+4*i])<<8|on[4+4*i]));
@@ -7610,17 +9128,27 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
             // (The plan is kept for step 2 either way: made once, logged once.)
             r.plan_kept=true; r.plan_for=r.pending_worn; r.diff_on=on; r.diff_fit=fit;
             if(d.ok) {
-              for(uint32_t piece:d.off) { scratch.ctx.r3.u64=custom; scratch.ctx.r4.u64=piece; scratch.Call(0x8248D198); }
-              r.by_diff=true; r.diff_wear=coopclothing::Filter(on.data(),unsigned(on.size()),d.wear);
+              for(uint32_t piece:d.stale) { scratch.ctx.r3.u64=custom; scratch.ctx.r4.u64=piece; scratch.Call(0x8248D198); }
+              r.by_diff=true; r.diff_wear=coopclothing::Filter(on.data(),unsigned(on.size()),d.wear); r.diff_off=d.off;
+              if(r.lost_put_back) clothing_lost_put_back+=unsigned(d.stale.size());
               static unsigned logged=0;
-              if(logged++<40) { char line[160]; std::snprintf(line,sizeof(line),"%s outfit changed: by difference, %zu pieces off, %u items on, %u stay",r.tag,d.off.size(),d.worn,d.kept); DressLog(line); }
+              if(logged++<100) { char line[200]; std::snprintf(line,sizeof(line),"%s outfit changed: by difference, %u items on first, then %zu pieces off (%zu stale ones off now), %u stay on throughout",r.tag,d.worn,d.off.size(),d.stale.size(),d.kept); DressLog(line); }
             }
           }
-          if(!r.by_diff) for(uint32_t i=0;i<54 && i<api->read_u32(kSlotTables+13056+cslot*4);++i) {
-            scratch.ctx.r3.u64=custom; scratch.ctx.r4.u64=api->read_u32(kSlotTables+13120+cslot*1080+i*20);
-            scratch.Call(0x8248D198);
+          if(!r.by_diff) {
+            for(uint32_t i=0;i<54 && i<api->read_u32(kSlotTables+13056+cslot*4);++i) {
+              scratch.ctx.r3.u64=custom; scratch.ctx.r4.u64=api->read_u32(kSlotTables+13120+cslot*1080+i*20);
+              scratch.Call(0x8248D198);
+            }
+            // (Counted and said why: each of these shows the bare body until its pieces are loaded again.)
+            ++clothing_full_again;
+            static unsigned logged=0;
+            if(clothing_pool && logged++<60) {
+              ProbeLog((std::string(r.tag)+" dressing again in full, everything off first ("+(r.full_dress ? "the clothes check or the colours asked for it" : r.listed<0 || r.dressed_record!=custom ? "not dressed by the pool in this record" :
+                        "an item not known here")+")").c_str());
+            }
           }
-          r.full_dress=false;
+          r.full_dress=false; r.lost_put_back=false;
           // By difference straight to step 2 (it waits for the take-off
           // requests to finish): step 1's 8248D340 is not a commit, it takes
           // off every node still on the record (a loop of 8248D198 on the
@@ -7631,56 +9159,185 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
         }
       }
     } else if(r.dress_step==1 && ClothingQueueIdle() && HeavyAvatarTurn()) {
-      HeavyAvatarStep heavy(r.tag,"dressing again (taken off)");
+      HeavyAvatarStep heavy(r.tag,r.first_queued ? "first dressing (taken off)" : "dressing again (taken off)");
       const uint32_t custom=api->read_u32(obj+4484);
       if(!r.by_diff) { scratch.ctx.r3.u64=custom; scratch.Call(0x8248D340); }   // (every node off: full dressings only)
       r.dress_step=2;
+      if(r.first_queued) { const double ms=heavy.Ms(); r.first_ms+=ms; r.first_worst_ms=std::max(r.first_worst_ms,ms); }
     } else if(r.dress_step==2 && ClothingQueueIdle() && !CutscenePlaying() && HeavyAvatarTurn()) {
-      HeavyAvatarStep heavy(r.tag,"dressing again (wearing)");
+      HeavyAvatarStep heavy(r.tag,r.first_queued ? "first dressing (wearing)" : "dressing again (wearing)");
       const uint32_t custom=api->read_u32(obj+4484);
-      std::vector<uint8_t> on;
-      coopclothing::Fit fit;
-      bool ok=true;
-      const bool by_diff=r.by_diff;
-      // (The outfit step 0 planned for: one received since goes on next.)
-      const std::vector<uint8_t> dressing=r.plan_kept ? r.plan_for : r.pending_worn;
+      r.wear_ok=true;
       if(r.by_diff) {
         // (3.0) By difference: the plan of step 0, and only what isn't on goes on.
-        on=r.diff_on; fit=r.diff_fit;
-        if(!r.diff_wear.empty() && r.diff_wear[0]) {
-          ok=WearItems(scratch,custom,r.diff_wear.data(),unsigned(r.diff_wear.size()));
-          std::vector<uint32_t> pieces; std::vector<uint8_t> wear;
-          for(unsigned i=0;i<r.diff_wear[0];++i) { pieces.push_back(WornItemPiece(uint32_t(r.diff_wear[1+4*i])<<24|uint32_t(r.diff_wear[2+4*i])<<16|uint32_t(r.diff_wear[3+4*i])<<8|r.diff_wear[4+4*i])); wear.push_back(1); }
-          if(const unsigned missing=coopclothing::NotWorn(pieces.data(),wear,RecordNodes(custom))) {
-            r.diff_failed_for=dressing; r.pool_redress=true; r.full_dress=true;
-            static unsigned logged=0;
-            if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"%s outfit changed: %u of %u items didn't go on by themselves; dressing it in full once",r.tag,missing,unsigned(r.diff_wear[0])); DressLog(line); }
-          }
-        }
-        ClothingAfterWear(scratch,custom,fit,r.tag);
-        r.by_diff=false;
+        if(!r.diff_wear.empty() && r.diff_wear[0]) r.wear_ok=WearItems(scratch,custom,r.diff_wear.data(),unsigned(r.diff_wear.size()));
       } else {
-        if(clothing_pool && r.plan_kept) { on=r.diff_on; fit=r.diff_fit; }   // (the difference failed: step 0's plan, not a second one)
-        else if(clothing_pool) {
-          uint16_t reserve[coopclothing::kCategories];
+        if(clothing_pool && !r.plan_kept) {   // (else step 0's plan, not a second one)
+          uint16_t reserve[coopclothing::kReserveSlots];
           const unsigned unknown=ClothingBaseReserve(&r,reserve);
-          on=ClothingPlan(scratch,custom,r.pending_worn.data(),unsigned(r.pending_worn.size()),r.clothing_tier,fit,r.tag,
-                          reserve,r.pending_worn==r.promoted_for ? r.clothing_promoted : 0,unknown);
-        } else on=r.pending_worn;
-        ok=WearItems(scratch,custom,on.data(),unsigned(on.size()));
-        if(clothing_pool) ClothingAfterWear(scratch,custom,fit,r.tag);
+          r.diff_on=ClothingPlan(scratch,custom,r.pending_worn.data(),unsigned(r.pending_worn.size()),r.clothing_tier,r.diff_fit,r.tag,
+                                 reserve,r.pending_worn==r.promoted_for ? r.clothing_promoted : 0,unknown,r.pending_worn==r.wear_swaps_for ? &r.wear_swaps : nullptr,
+                                 ClothingDetailOff(r.clothing_detail_far));
+        } else if(!clothing_pool) { r.diff_on=r.pending_worn; r.diff_fit=coopclothing::Fit{}; }
+        // (The outfit planned for: one received since goes on next.)
+        if(!r.plan_kept) { r.plan_for=r.pending_worn; r.plan_kept=true; }
+        r.wear_ok=WearItems(scratch,custom,r.diff_on.data(),unsigned(r.diff_on.size()));
       }
+      // Round 2: what went on is read in step 3, once the game's queue has run
+      // the wear. 8248DE28 only queues it (8248D088), so read here no new item
+      // had a node: every change by difference looked refused and was
+      // followed by a full dressing, everything off and on again (the bare
+      // chest of the 11-player test), and that outfit never went by
+      // difference again.
+      r.wear_pass=avatar_pass; r.wear_at=now; r.dress_step=3;
+      if(r.first_queued) { const double ms=heavy.Ms(); r.first_ms+=ms; r.first_worst_ms=std::max(r.first_worst_ms,ms); }
+    } else if(r.dress_step==3 && coopclothing::WearSettled(avatar_pass==r.wear_pass,api->read_u32(0x8370F894)!=0,ClothingSlotLoading(api->read_u32(obj+4484)),now-r.wear_at)) {
+      const uint32_t custom=api->read_u32(obj+4484);
+      const std::vector<uint8_t> on=r.diff_on, dressing=r.plan_for;
+      const coopclothing::Fit fit=r.diff_fit;
+      const bool by_diff=r.by_diff;
+      unsigned missing=0;
+      std::vector<uint32_t> late;   // (pieces left on for a replacement that isn't loaded yet)
+      if(by_diff) {
+        std::vector<uint32_t> pieces; std::vector<uint8_t> wear;
+        for(unsigned i=0;!r.diff_wear.empty() && i<r.diff_wear[0];++i) { pieces.push_back(WornItemPiece(uint32_t(r.diff_wear[1+4*i])<<24|uint32_t(r.diff_wear[2+4*i])<<16|uint32_t(r.diff_wear[3+4*i])<<8|r.diff_wear[4+4*i])); wear.push_back(1); }
+        // What the new plan dropped comes off now, the new pieces being
+        // loaded; one whose replacement (the new item in its category) isn't
+        // stays on for now (clothing.h MayTakeOff).
+        for(uint32_t piece:r.diff_off) {
+          const uint32_t c=Readable(piece,36) ? api->read_u32(piece+32) : 99;
+          bool replaced=false, loaded=false;
+          for(uint32_t p:pieces) if(p && Readable(p,36) && api->read_u32(p+32)==c) { replaced=true; loaded=ClothingPieceLoaded(custom,p); }
+          if(!coopclothing::MayTakeOff(replaced,loaded)) { late.push_back(piece); continue; }
+          scratch.ctx.r3.u64=custom; scratch.ctx.r4.u64=piece; scratch.Call(0x8248D198);
+        }
+        missing=coopclothing::NotWorn(pieces.data(),wear,RecordNodes(custom));
+        // (No full dressing for it: the slot's flags are the same either way,
+        // so the game would leave the same items off, and everything else
+        // would come off for nothing. The pool's tick asks for another wear
+        // option, ClothingWearRetry.)
+        static unsigned logged=0;
+        if((missing || !late.empty()) && logged++<40) { char line[260]; std::snprintf(line,sizeof(line),"%s outfit changed: the game left %u of the %u new items off (read after its queue ran); the rest stays on, %zu pieces whose replacement isn't loaded too (%.1f s after the wear)",r.tag,missing,r.diff_wear.empty() ? 0u : unsigned(r.diff_wear[0]),late.size(),(now-r.wear_at)/1000.0); DressLog(line); }
+      }
+      if(clothing_pool) ClothingAfterWear(scratch,custom,fit,r.tag);
       ClothingNoteFit(r,fit,on,now,WornCount(custom));
-      char line[160];
+      if(r.first_queued) {
+        // (performance_review_2026-12-20 #1) A queued first dressing is on:
+        // how long it took across updates. Its character stays hidden until
+        // its torso and legs are loaded (below, ShowFirst), or, when the plan
+        // had to leave one off for memory, the HideBare way (20 s at most).
+        r.first_queued=false; r.first_settled=now;
+        const double took=(now-r.first_started)/1000.0;
+        ++clothing_first_done; clothing_first_s+=took; clothing_first_max_s=std::max(clothing_first_max_s,took); clothing_first_step_ms=std::max(clothing_first_step_ms,r.first_worst_ms);
+        char line[300];
+        std::snprintf(line,sizeof(line),"%s clothing: %zu bytes %s",r.tag,dressing.size(),r.wear_ok?"worn":"not fully applied");
+        DressLog(line);
+        const bool lacking=clothing_pool && clothing_hide_bare && coopclothing::HideBare(fit.essential,fit.lacking);
+        static unsigned logged=0;
+        if(logged++<200) {
+          std::snprintf(line,sizeof(line),"%s first dressing (queued): %u items listed, worn %.2f s after it began, over %u updates (its steps %.1f ms in all, the longest %.1f ms); %s",
+                        r.tag,WornCount(custom),took,avatar_pass-r.first_pass,r.first_ms,r.first_worst_ms,
+                        !r.first_hidden ? "shown already (the 20 s from its character made were up)" :
+                        lacking ? "hidden until its top and trousers have memory (the old 'shown after N s hidden' line ends it)" : clothing_pool ? "hidden until its top and trousers are loaded" : "shown");
+          ProbeLog(line);
+        }
+        // (Lacking them for memory: the HideBare way, its 20 s counted from its
+        // character made, so it is never hidden longer than that in all.)
+        if(lacking && r.first_hidden) {
+          r.first_hidden=false; r.bare_hidden=true; r.bare_hidden_at=r.first_made_at; ++clothing_hidden_bare;
+          static unsigned logged_bare=0;
+          if(logged_bare++<200) ProbeLog((std::string(r.tag)+" clothing: no memory yet for its "+ClothingCategoryList(fit.essential&fit.lacking)+": its character stays hidden until they are on (20 s at most; mod.ini clothing_hide_bare)").c_str());
+        } else if(!clothing_pool && r.first_hidden) { r.first_hidden=false; r.bare_hidden=false; r.first_spell_over=true; SetCharacterHidden(scratch,obj,false); }
+      } else {
+      char line[200];
       std::snprintf(line,sizeof(line),"%s dressed again%s: %zu bytes %s, %u items listed (%.1f s)",r.tag,by_diff ? " (by difference)" : "",dressing.size(),
-                    ok?"worn":"not fully applied",WornCount(custom),(now-r.dress_started)/1000.0);
+                    r.wear_ok?"worn":"not fully applied",WornCount(custom),(now-r.dress_started)/1000.0);
       DressLog(line);
+      }
       r.applied_worn=dressing; if(r.pending_worn==dressing) r.pending_worn.clear();
-      r.dressed_record=custom; r.dress_step=0; r.plan_kept=false;
+      r.dressed_record=custom; r.dress_step=0; r.plan_kept=false; r.by_diff=false; r.diff_off=late;
+    }
+    // (A piece left on in step 3 comes off as soon as its replacement is loaded;
+    // one whose replacement never comes stays until this player's next dressing.)
+    if(!r.dress_step && !r.diff_off.empty() && r.dressed_record==api->read_u32(obj+4484) && ClothingQueueIdle()) {
+      const uint32_t custom=api->read_u32(obj+4484);
+      for(size_t i=0;i<r.diff_off.size();) {
+        if(!ClothingReplacementLoaded(custom,r.diff_off[i])) { ++i; continue; }
+        scratch.ctx.r3.u64=custom; scratch.ctx.r4.u64=r.diff_off[i]; scratch.Call(0x8248D198);
+        r.diff_off.erase(r.diff_off.begin()+long(i));
+      }
     }
     if(r.dress_step && now-r.dress_started>20000) {
       ProbeLog((std::string(r.tag)+" dressing gave up: the game's clothing requests didn't finish in 20 s; trying again later").c_str());
-      r.dress_step=0; r.by_diff=false; r.plan_kept=false;
+      r.dress_step=0; r.by_diff=false; r.plan_kept=false; r.diff_off.clear();
+      // (A queued first dressing: shown again; its first dressing starts over.)
+      if(r.first_queued) {
+        r.first_queued=false;
+        if(r.first_hidden) { r.first_hidden=false; r.bare_hidden=false; r.first_spell_over=true; SetCharacterHidden(scratch,obj,false); }
+      }
+    }
+    // Round 2, bare while dressing: the updates this character is shown with
+    // no top or no trousers loaded while its plan (the one going on, else the
+    // last) has one (clothing.h BareNow), counted for the Clothing line, each
+    // spell logged when it ends. And a first dressing hidden for its top or
+    // trousers is shown again once both are loaded (ShowAgain).
+    if(r.bare_hidden && r.first_hidden) {
+      // (performance_review_2026-12-20 #1, the merged test) Hidden from its
+      // character made until its first dressing is on and its torso and legs
+      // are loaded, 20 s at most in all (clothing.h ShowFirstNow).
+      const bool under_way=r.dress_step || r.first_queued || r.applied_worn.empty();
+      const uint64_t loaded=ClothingLoaded(api->read_u32(obj+4484));
+      if(coopclothing::ShowFirstNow(under_way,r.clothing_ess,r.clothing_refused,loaded,now-r.first_settled,now-r.first_made_at)) {
+        r.bare_hidden=false; r.first_hidden=false; r.first_spell_over=true;
+        SetCharacterHidden(scratch,obj,false);
+        static unsigned logged=0;
+        if(logged++<200) {
+          char line[300], began[64]="its first dressing not begun";
+          if(r.first_started>=r.first_made_at) std::snprintf(began,sizeof(began),"its first dressing began after %.2f s",(r.first_started-r.first_made_at)/1000.0);
+          std::snprintf(line,sizeof(line),"%s first dressing (queued): shown %.2f s after its character was made, %s (%s)",r.tag,(now-r.first_made_at)/1000.0,began,
+                        under_way ? "its first dressing not on: the 20 s are up" :
+                        (r.clothing_refused&r.clothing_ess) ? "the game refuses its top or trousers" :
+                        !coopclothing::BareTorso(r.clothing_ess,loaded) && !coopclothing::BareLegs(r.clothing_ess,loaded) ? "its top and trousers are loaded" :
+                        now-r.first_made_at>=coopclothing::kBareHideMs ? "its top or trousers still loading: the 20 s are up" : "5 s after its wear, its top or trousers still loading");
+          ProbeLog(line);
+        }
+      } else SetCharacterHidden(scratch,obj,true);   // (a cutscene's end showed it meanwhile)
+    } else
+    if(r.bare_hidden) {
+      if(coopclothing::ShowAgain(r.clothing_ess,r.clothing_refused,ClothingLoaded(api->read_u32(obj+4484)),now-r.bare_hidden_at)) {
+        r.bare_hidden=false; r.first_spell_over=true;
+        SetCharacterHidden(scratch,obj,false);
+        static unsigned logged=0;
+        if(logged++<200) { char line[200]; std::snprintf(line,sizeof(line),"%s clothing: shown after %.1f s hidden (%s)",r.tag,(now-r.bare_hidden_at)/1000.0,
+                                                        now-r.bare_hidden_at>=coopclothing::kBareHideMs ? "still without its top or trousers: the 20 s are up" : (r.clothing_refused&r.clothing_ess) ? "the game refuses its top or trousers" : "its top and trousers are on"); ProbeLog(line); }
+      } else SetCharacterHidden(scratch,obj,true);   // (a cutscene's end showed it meanwhile)
+    }
+    // (The merged test) A character shown before its first dressing is on
+    // counts too: nothing of its outfit is on (the Clothing line never saw the
+    // 2-3 s the Mac showed Bot6 bare, as it counted from the plan on). Before
+    // its first dressing is the first-dressing test above: no outfit applied
+    // AND not dressed in this record. (Round 3: applied_worn alone, emptied by
+    // every pool re-dress and clothes check, counted each re-dress of a dressed
+    // player as bare - 250 updates on the PC, all of them dressed.)
+    if(clothing_pool && Readable(api->read_u32(obj+4484),12) && !(r.far_m>0 && !r.far_back)) {
+      const bool undressed=r.applied_worn.empty() && r.dressed_record!=api->read_u32(obj+4484);
+      if(undressed || r.dressed_record==api->read_u32(obj+4484)) {
+      const uint64_t loaded=ClothingLoaded(api->read_u32(obj+4484));
+      const uint64_t planned=r.dress_step && r.plan_kept ? r.diff_fit.on : r.clothing_on;
+      const bool shown=!(api->read_u32(obj+120)&0x08000000u);
+      const bool bare=shown && (undressed || (!r.bare_hidden && coopclothing::BareNow(planned,r.clothing_refused,loaded)));
+      if(bare) {
+        if(!r.bare_run++) { r.bare_since=now; r.bare_undressed=undressed; }
+        ++clothing_bare_updates; ++clothing_bare_window;
+        if(undressed) ++clothing_bare_undressed;
+      } else if(r.bare_run) {
+        ++clothing_bare_spells;
+        static unsigned logged=0;
+        if(logged++<100) { char line[240]; std::snprintf(line,sizeof(line),"%s clothing: shown without a loaded top or trousers for %u updates (%.2f s) %s",r.tag,r.bare_run,(now-r.bare_since)/1000.0,
+                                                         r.bare_undressed ? "before its first dressing (nothing of its outfit on yet)" : "while dressing"); ProbeLog(line); }
+        r.bare_run=0;
+      }
+      }
     }
     std::vector<float> morphs;
     { std::lock_guard lock(pose_mutex); RemoteIn& in=remote_in[slot]; if(in.morphs_new) { morphs=in.morphs; in.morphs_new=false; } }
@@ -7746,6 +9403,25 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
     const uint32_t want=(p.flags>>8)&0xFF;
     if(want!=r.gun.pose_want) { r.gun.pose_want=want; r.gun.pose_since=now; }
     if(now>=r.gun.hold_until && now-r.gun.pose_since>=(want ? 400u : 1500u) && r.shots.empty()) MatchWeapon(scratch,obj,want,r.gun);
+    // (server-1 test: "a drawn pistol not seen at rest". The gun was in this
+    // hand 400 ms after their switch; whether the game then shows it is its
+    // own put-away test 82446460 -> +2328, each update: counted, and what it
+    // saw logged when it hides a gun their pose says is out.)
+    if(want && uint32_t(HandWeapon(obj)+1)==want) {
+      ++guns_armed;
+      if(api->read_u32(obj+216)&0x80000000u) ++guns_raised;
+      if(api->read_u8(obj+2328)) {
+        ++guns_put_away;
+        static LogBudget budget;
+        if(!(p.flags&(kPoseRagdoll|kPoseDead)) && budget.Take(now,2)) {
+          char line[240];
+          std::snprintf(line,sizeof(line),"%s's gun (weapon %u) is in hand here but put away by the game: +212 %08X +216 %08X +224 %u +508 %u +516 %u/%u +576 %d +604 %d +756 %d +780 %u +2408 %u +3700 %d",r.tag,want,
+                        api->read_u32(obj+212),api->read_u32(obj+216),api->read_u32(obj+224),api->read_u32(obj+508),api->read_u32(obj+516),api->read_u32(obj+520),int32_t(api->read_u32(obj+576)),
+                        int32_t(api->read_u32(obj+604)),int32_t(api->read_u32(obj+756)),api->read_u32(obj+780),api->read_u32(obj+2408),int32_t(api->read_u32(obj+3700)));
+          ProbeLog(line);
+        }
+      }
+    }
   }
   // Their camera (rockets and throws aim with it) and their aiming stance:
   // the gun up while they aim (each raise holds 2.5 s), so shots fire at once.
@@ -7766,7 +9442,7 @@ void UpdateAvatar(GuestScratch& scratch,Remote& r,int slot,uint64_t now,bool clo
   }
   if(UpdateRemoteCar(scratch,r,obj,p,now)) {
     // 2.2.14: seated, in no state where they are (-1) but in one here: out of
-    // it (the user, 2.2.13 test: "when the player got into my car, it showed
+    // it (reported, 2.2.13 test: "when the player got into my car, it showed
     // them standing up").
     if(r.anim_state>=227 && api->read_u32(obj+952)<227 && now>=r.next_anim && api->read_u32(obj+2496) && !api->read_u32(obj+780)) {
       static unsigned logged=0;
@@ -7929,6 +9605,69 @@ void ClothingRecordCheck(const Remote& r,uint32_t obj) {
 // lowest of the last 5 min, the Clothing line); room for an arena again after
 // none moves the memory epoch on (at most every 30 s).
 bool OnThisScreen(GuestScratch& scratch,uint32_t obj);   // (with the world stream's member side)
+// (clothing.h RetryWearOption) The items of this character's last dressing
+// that the game left off (no node for their piece once its queue ran), of any
+// category: each in another wear option of its item that the slot's own flag
+// bytes allow (*(0x83039410 + slot x 4), count *0x8370E7B4: what 82312A60
+// tests), kept in wear_swaps for this outfit. True: at least one found (the
+// caller dresses it again, by difference: only those items go on). Each item
+// once per outfit.
+bool ClothingWearRetry(Remote& r,uint32_t custom) {
+  using namespace coopclothing;
+  if(!clothing_wear_fallback || r.put_on.empty() || r.put_on.size()!=1u+4u*r.put_on[0] || !Readable(custom,12)) return false;
+  const uint32_t slot=api->read_u32(custom+8);
+  if(slot>=12) return false;
+  const uint32_t bytes=api->read_u32(0x83039410+slot*4), count=std::min<uint32_t>(api->read_u32(0x8370E7B4),256);
+  if(!count || !Readable(bytes,count)) return false;
+  Flags flags;
+  for(uint32_t i=0;i<count;++i) if(api->read_u8(bytes+i)) flags.Set(i);
+  const std::vector<RecordNode> nodes=RecordNodes(custom);
+  if(r.wear_swaps_for!=r.applied_worn) { r.wear_swaps.clear(); r.wear_tried.clear(); r.wear_swaps_for=r.applied_worn; }
+  // The flags the whole outfit sets as it was sent (each item's wear option's active ones, +12 / +16).
+  Flags outfit;
+  if(r.applied_worn.size()==1u+4u*r.applied_worn[0])
+    for(unsigned i=0;i<r.applied_worn[0];++i) {
+      const uint8_t* b=&r.applied_worn[1+4*i];
+      const uint32_t v=uint32_t(b[0])<<24|uint32_t(b[1])<<16|uint32_t(b[2])<<8|b[3], item=WornItemEntry(v), index=(v>>14)&0x3F;
+      const uint32_t list=item ? api->read_u32(item+28) : 0, n=item ? api->read_u32(item+32) : 0;
+      if(item && n<=64 && index<n && Readable(list,n*52)) ReadWearFlags(list+index*52,12,8,outfit);
+    }
+  unsigned found=0;
+  for(unsigned i=0;i<r.put_on[0];++i) {
+    const uint8_t* b=&r.put_on[1+4*i];
+    const uint32_t v=uint32_t(b[0])<<24|uint32_t(b[1])<<16|uint32_t(b[2])<<8|b[3];
+    const uint32_t piece=WornItemPiece(v), item=WornItemEntry(v);
+    const int c=WornItemCategory(v);
+    if(!piece || !item || c<0 || std::any_of(nodes.begin(),nodes.end(),[&](const RecordNode& x) { return x.piece==piece; })) continue;
+    if(std::find(r.wear_tried.begin(),r.wear_tried.end(),v&~(0x3Fu<<14))!=r.wear_tried.end() || r.wear_tried.size()>=64) continue;
+    const uint32_t list=api->read_u32(item+28), options_n=api->read_u32(item+32), sent=(v>>14)&0x3F;
+    std::vector<WearOption> options;
+    if(!options_n || options_n>64 || sent>=options_n || !Readable(list,options_n*52) || !ReadWearOptions(v,c,list,options_n,options)) continue;
+    // (Not an item that fits the outfit as its owner wears it and is off only
+    // because the plan left another one off: the hair in its hat wear while
+    // the hat waits for memory. That one comes back with the hat, Promote.)
+    if(outfit.HasAll(options[sent].required) && !outfit.Any(options[sent].incompatible)) continue;
+    r.wear_tried.push_back(v&~(0x3Fu<<14));
+    const unsigned pick=RetryWearOption(options.data(),options_n,sent,flags);
+    static unsigned logged=0;
+    char line[320];
+    if(pick==sent) {
+      ++clothing_wear_stuck;
+      std::snprintf(line,sizeof(line),"%s clothing: the game left its %s off (%08X, wear option %u of %u: a flag it requires isn't set by this outfit, or one it rules out is), and no other wear option of that item fits here; it stays off",
+                    r.tag,ClothingCategoryName(c).c_str(),v,sent,options_n);
+      if(logged++<60) ProbeLog(line);
+      continue;
+    }
+    const uint32_t fixed=(v&~(0x3Fu<<14))|(uint32_t(pick)<<14);
+    r.wear_swaps.erase(std::remove_if(r.wear_swaps.begin(),r.wear_swaps.end(),[&](uint32_t s) { return !((s^fixed)&~(0x3Fu<<14)); }),r.wear_swaps.end());
+    r.wear_swaps.push_back(fixed);
+    ++found; ++clothing_wear_retried;
+    std::snprintf(line,sizeof(line),"%s clothing: the game left its %s off as sent (wear option %u of %u: a flag it requires isn't set, or one it rules out is); it goes on in wear option %u (%08X -> %08X, %s), once",
+                  r.tag,ClothingCategoryName(c).c_str(),sent,options_n,pick,v,fixed,options[pick].name==options[sent].name ? "the same style" : "another style");
+    if(logged++<60) ProbeLog(line);
+  }
+  return found!=0;
+}
 void ClothingPoolTick(GuestScratch& scratch,uint64_t now) {
   static uint64_t next=0, next_memory=0, room_epoch_at=0;
   static bool room_lost=false, room_pending=false;
@@ -7943,7 +9682,7 @@ void ClothingPoolTick(GuestScratch& scratch,uint64_t now) {
   int slots[kSlots];
   unsigned n=0;
   for(int s=0;s<kSlots;++s) {
-    const Remote& r=remotes[s];
+    Remote& r=remotes[s];
     const uint32_t obj=r.player_obj ? ResolveHuman(r.avatar) : 0;
     if(!obj) continue;
     ClothingRecordCheck(r,obj);
@@ -7955,8 +9694,41 @@ void ClothingPoolTick(GuestScratch& scratch,uint64_t now) {
     v.changed=r.dress_epoch!=clothing_epoch;
     v.wearing=!r.put_on.empty() ? r.put_on[0]>0 : !r.applied_worn.empty();
     v.on_screen=(api->read_u32(obj+216)&0x4000) && OnThisScreen(scratch,obj);   // (review_overnight M4: items taken from those off it first)
+    v.room_after=r.room_after;   // (performance_review_2026-12-20 #2)
+    // (#6) Its small extras for the distance (clothing.h DetailFar): one with
+    // nothing to change (none on going far, none left off coming near) only has
+    // its state flipped, for its next dressing; the others PickDetail below.
+    v.detail_far=r.clothing_detail_far; v.detail_on=r.clothing_on&ClothingDetailMask(); v.detail_off=r.clothing_detail;
+    if(v.dressed) {
+      const bool far_now=DetailFar(v.distance,r.clothing_detail_far,clothing_detail_m);
+      if(far_now!=r.clothing_detail_far && !(far_now ? v.detail_on : v.detail_off)) r.clothing_detail_far=v.detail_far=far_now;
+    }
     const uint64_t promoted=r.applied_worn==r.promoted_for ? r.clothing_promoted : 0;
     for(int c=0;c<kCategories;++c) if((r.clothing_short&Bit(c)) && BaseFor(c,promoted)) v.base_lacking|=Bit(c);
+    // (Torso and legs first: what of them it lacks; a coat that is its only top counts as its base layer too.)
+    v.core_lacking=r.clothing_short&r.clothing_ess; v.base_lacking|=v.core_lacking;
+    // What its last dressing put on that has no node 3 s later: the game left
+    // it off (a wear option whose flags aren't set, 82312A60). Nothing is held
+    // for it (ClothingBaseReserve), and the Clothing line counts it.
+    if(v.dressed && r.dressed_at && now-r.dressed_at>=3000 && ClothingQueueIdle()) {
+      uint16_t nodes[kCategories];
+      r.clothing_refused=r.clothing_on&~ClothingNodeCategories(api->read_u32(obj+4484),nodes);
+      static unsigned logged=0;
+      if((r.clothing_refused&~r.refused_logged) && logged++<40) {
+        ProbeLog((std::string(r.tag)+" clothing: the game didn't put on "+ClothingCategoryList(r.clothing_refused)+
+                  ((r.clothing_refused&r.clothing_ess) ? " (its torso or legs among them: no wear option the game takes with the rest)" : "")+
+                  "; no component is held for that").c_str());
+      }
+      r.refused_logged|=r.clothing_refused;
+      // (Round 2) Any item, hats and hair too: another wear option of it the
+      // game takes, put on by difference (the rest stays on). Each item once
+      // per outfit: what is still refused after that stays off.
+      // (Asked by piece, once per dressing; each item once per outfit.)
+      if(clothing_wear_fallback && r.wear_checked_at!=r.dressed_at) {
+        r.wear_checked_at=r.dressed_at;
+        if(ClothingWearRetry(r,api->read_u32(obj+4484))) { r.pool_redress=true; r.next_clothes_check=0; r.refused_logged=0; v.dressed=false; }
+      }
+    }
   }
   if(!clothing_started) return;
   const uint32_t low=clothing_low.Low(now);
@@ -7967,12 +9739,12 @@ void ClothingPoolTick(GuestScratch& scratch,uint64_t now) {
   // R2). Never with mod.ini clothing_release = 0 (memory kept until exit).
   {
     const bool was=clothing_memory_low;
-    clothing_memory_low=clothing_release && MemoryLow(was,clothing_free_mb,low,ArenasBytes(clothing_arenas));
+    clothing_memory_low=clothing_release && MemoryLow(was,clothing_free_mb,low,LowArenasBytes(clothing_arenas));
     static unsigned logged_low=0;   // (review_overnight L8)
     if(clothing_memory_low!=was && logged_low++<50) {
       char line[200];
       if(clothing_memory_low) std::snprintf(line,sizeof(line),"Clothing pool: memory low (%u MB physical free, lowest %s in 5 min less the arenas), giving memory back",
-                                            clothing_free_mb,low==kUnknownMb ? "?" : std::to_string(LowNowMb(low,ArenasBytes(clothing_arenas))).c_str());
+                                            clothing_free_mb,low==kUnknownMb ? "?" : std::to_string(LowNowMb(low,LowArenasBytes(clothing_arenas))).c_str());
       else std::snprintf(line,sizeof(line),"Clothing pool: memory back (%u MB physical free): players dressed again",clothing_free_mb);
       ProbeLog(line);
     }
@@ -7981,7 +9753,7 @@ void ClothingPoolTick(GuestScratch& scratch,uint64_t now) {
   static bool shed_held=false;
   if(!clothing_memory_low) { shed_watch={}; shed_held=false; }
   else {
-    clothing_base_pressure=false;   // (set by fair sharing below only: not stale through memory low, review_memfair L1)
+    clothing_base_pressure=clothing_core_pressure=false;   // (set by fair sharing below only: not stale through memory low, review_memfair L1)
     ClothingGiveBack(scratch,now);
     if(!n || CutscenePlaying() || host_cutscene.load() || !PoolChangeDue(now,clothing_next_dress,clothing_next_pool) || ClothingDressInFlight(nullptr)) return;
     // (Not with no arenas to give back, nor after 30 s of shedding that freed
@@ -8010,7 +9782,7 @@ void ClothingPoolTick(GuestScratch& scratch,uint64_t now) {
     clothing_next_pool=now+kPoolGapMs;
     return;
   }
-  const bool room=ArenaAllowed(clothing_free_mb,kArenaBytes,ArenasBytes(clothing_arenas),low);
+  const bool room=HighFreeMb(scratch)>kHighKeepMb || ArenaAllowed(clothing_free_mb,kArenaBytes,LowArenasBytes(clothing_arenas),low);
   // Fair sharing (memory_fair_notes 1): a player here lacking part of its base
   // layer. Then the co-op components nobody uses outside those categories go
   // back (their buffers become spares any category can take), nobody gets
@@ -8028,18 +9800,57 @@ void ClothingPoolTick(GuestScratch& scratch,uint64_t now) {
   const bool arena_room=room && !clothing_arena_refused;
   const uint64_t base_lacking=arena_room ? 0 : BaseLackingAll(views,n);
   clothing_base_pressure=base_lacking!=0;
-  bool base_room=room, freeing=false;
+  // Torso and legs first (clothing_at_the_cap): a player here lacking its top
+  // or its trousers. Then everything free outside those categories goes back
+  // (a free shirt component is worn as it is), only such a player is dressed
+  // again, every player's extras go (one each kCoreGapMs, not waiting for the
+  // last one's memory), and after that the hair, shoes and second layer of a
+  // player whose memory holds what is lacked (kCore).
+  const uint64_t core_lacking=clothing_core_first && !arena_room ? CoreLackingAll(views,n) : 0;
+  const bool core_first=core_lacking!=0;
+  clothing_core_pressure=core_first;
+  bool base_room=room, core_room=room, freeing=false;
   if(base_lacking) {
-    if(clothing_release) ClothingGiveBack(scratch,now,~base_lacking,false);
+    const uint64_t kept=core_first ? core_lacking : base_lacking;
+    if(clothing_release) ClothingGiveBack(scratch,now,~kept,false);
     base_room=ClothingBufferRoom(base_lacking);
-    freeing=ClothingFreeing(~base_lacking,now);
+    core_room=core_first && ClothingBufferRoom(core_lacking);
+    freeing=ClothingFreeing(~kept,now);
   }
   // (Room again: once there is room for 2 MB after none, so free memory
   // around the floor doesn't bump it each time; one that comes within 30 s
   // of the last bump waits for the 30 s instead of being lost: review_clothing12 M2 / L1.)
   if(!room) { room_lost=true; room_pending=false; }
-  else if(room_lost && RoomMb(clothing_free_mb,low,ArenasBytes(clothing_arenas))>=2) { room_lost=false; room_pending=true; }
+  else if(room_lost && RoomMb(clothing_free_mb,low,LowArenasBytes(clothing_arenas))>=2) { room_lost=false; room_pending=true; }
   if(room_pending && now-room_epoch_at>=30000) { ++clothing_epoch; room_epoch_at=now; room_pending=false; }
+  // (performance_review_2026-12-20 #5) The pool was a high-water mark: after
+  // a busy moment (players gone, others undressed for memory) its components
+  // and arenas stayed until memory ran low or the session ended (the Mac kept
+  // 30 MB in 33 arenas with nobody else there, 14 MB free instead of 42). Once
+  // nobody was dressed for clothing_idle_give_back_s (120 s) and nobody here
+  // lacks anything nor was left short in the last minute, what nobody uses
+  // goes back as in memory low (ClothingGiveBack: seen idle 5 s at every look,
+  // so it is asked each tick; arenas with no buffer in use go back to the
+  // game). The next dressing grows the pool again. Never with clothing_release = 0.
+  if(clothing_release && clothing_idle_give_back_ms && !base_lacking && !ClothingShort(now) && now>=clothing_next_dress+clothing_idle_give_back_ms &&
+     !CutscenePlaying() && !host_cutscene.load()) {
+    bool busy=false;   // (someone lacking, or not dressed yet, or being dressed)
+    for(unsigned i=0;i<n;++i) { const Remote& o=remotes[slots[i]]; busy|=views[i].lacking!=0 || o.applied_worn.empty() || o.dress_step || o.pool_redress; }
+    if(!busy) {
+      const unsigned arenas_before=clothing_arenas_freed;
+      const uint64_t bytes_before=clothing_bytes;
+      if(const unsigned back=ClothingGiveBack(scratch,now)) {
+        clothing_idle_given+=back;
+        static unsigned logged=0;
+        if(logged++<30) {
+          char line[300];
+          std::snprintf(line,sizeof(line),"Clothing pool: %u components (%.1f MB) and %u arenas given back mid-session (nobody dressed for %u s, nobody lacking); pool now %.1f MB in %zu arenas, %u MB physical free",
+                        back,(bytes_before-clothing_bytes)/1048576.0,clothing_arenas_freed-arenas_before,unsigned(clothing_idle_give_back_ms/1000),clothing_bytes/1048576.0,clothing_arenas.size(),clothing_free_mb);
+          ProbeLog(line);
+        }
+      }
+    }
+  }
   if(!n || CutscenePlaying() || host_cutscene.load() || !PoolChangeDue(now,clothing_next_dress,clothing_next_pool) || ClothingDressInFlight(nullptr)) return;
   // (A category's free components went up since the last tick outside a
   // dressing - pieces the game unloaded or took off, a character gone, a
@@ -8065,15 +9876,60 @@ void ClothingPoolTick(GuestScratch& scratch,uint64_t now) {
   }
   // (Back into a full outfit also on a spare or arena tail that holds what was left off: the memory taken earlier.)
   const bool any_room=room || ClothingBufferRoom(waiting);
-  const Change change=PickChange(views,n,ClothingShort(now),free_cats,base_lacking ? base_room : any_room,now,base_lacking!=0);
+  const Change change=PickChange(views,n,ClothingShort(now),free_cats,core_first ? core_room : base_lacking ? base_room : any_room,now,base_lacking!=0,core_first);
   if(change.index<0) {
-    if(!clothing_release || !MayTakeExtras(base_lacking,free_cats,base_room,freeing)) return;
-    const Change take=PickTake(views,n,ClothingCoopExtras(),now);
+    if(!clothing_release || !MayTakeExtras(core_first ? core_lacking : base_lacking,free_cats,core_first ? core_room : base_room,core_first ? false : freeing)) {
+      // (performance_review_2026-12-20 #6) Nothing else to change: a player's
+      // small extras off for the distance, or back on (not while someone here
+      // lacks part of its base layer: then they would take its memory).
+      const DetailChange d=PickDetail(views,n,clothing_detail_m,now,!base_lacking && !core_first);
+      if(d.index<0) return;
+      Remote& r=remotes[slots[d.index]];
+      const View& v=views[d.index];
+      ++clothing_detail_changes;
+      static unsigned logged=0;
+      if(logged++<100) {
+        char line[400];
+        std::snprintf(line,sizeof(line),"%s clothing: small extras %s %.0f m for the distance (now %.1f m; %s; mod.ini clothing_detail_m = %.0f)",r.tag,d.off ? "off beyond" : "back on within",
+                      d.off ? clothing_detail_m : std::max(0.0f,clothing_detail_m-kDetailHysteresisM),v.distance,ClothingCategoryList(d.off ? v.detail_on : v.detail_off).c_str(),clothing_detail_m);
+        ProbeLog(line);
+      }
+      r.clothing_detail_far=d.off; r.pool_redress=true; r.next_outfit_change=now+kSwapMs; r.next_clothes_check=0;
+      clothing_next_pool=now+kPoolGapMs;
+      return;
+    }
+    Change take=PickTake(views,n,ClothingCoopExtras(),now);
+    if(take.index<0 && core_first && !freeing) {
+      for(unsigned i=0;i<n;++i) {
+        const Remote& o=remotes[slots[i]];
+        const uint32_t obj=ResolveHuman(o.avatar);
+        views[i].core_take=obj && views[i].dressed && ClothingTakeHelps(api->read_u32(obj+4484),o.clothing_ess,core_lacking);
+      }
+      take=PickTake(views,n,0,now,true);
+    }
     if(take.index<0) {
+      // (Round 3: nobody left to take from, so the small extras of a player
+      // beyond clothing_detail_m go off here too: it frees memory and only
+      // takes off. Never back on while a base layer is lacking.)
+      if(const DetailChange d=PickDetail(views,n,clothing_detail_m,now,false); d.index>=0) {
+        Remote& o=remotes[slots[d.index]];
+        ++clothing_detail_changes;
+        static unsigned logged=0;
+        if(logged++<100) {
+          char line[400];
+          std::snprintf(line,sizeof(line),"%s clothing: small extras off beyond %.0f m for the distance (now %.1f m; %s; a base layer here lacking)",o.tag,clothing_detail_m,views[d.index].distance,
+                        ClothingCategoryList(views[d.index].detail_on).c_str());
+          ProbeLog(line);
+        }
+        o.clothing_detail_far=true; o.pool_redress=true; o.next_outfit_change=now+kSwapMs; o.next_clothes_check=0;
+        clothing_next_pool=now+(core_first ? kCoreGapMs : kPoolGapMs);
+        return;
+      }
       static uint64_t logged_none=0;
       if(now-logged_none>=60000) {
         logged_none=now;
-        ProbeLog(("Clothing pool: base layer short ("+ClothingCategoryList(base_lacking)+"), and nobody left wearing extras on co-op's memory to take").c_str());
+        if(core_first) ProbeLog(("Clothing pool: a top or trousers short ("+ClothingCategoryList(core_lacking)+"): nobody left wearing extras on co-op's memory, and no player's other items would free a buffer that holds one").c_str());
+        else ProbeLog(("Clothing pool: base layer short ("+ClothingCategoryList(base_lacking)+"), and nobody left wearing extras on co-op's memory to take").c_str());
       }
       return;
     }
@@ -8083,13 +9939,19 @@ void ClothingPoolTick(GuestScratch& scratch,uint64_t now) {
     static unsigned logged=0;
     if(logged++<100) {
       char line[400];
+      if(take.tier==kCore)
+        std::snprintf(line,sizeof(line),"%s clothing: down to its torso and legs for another player's (%.0f m, %s; memory %u MB physical free; lacking: %s)",d.tag,
+                      v.distance,v.on_screen ? "on screen" : "off screen",clothing_free_mb,ClothingCategoryList(core_lacking).c_str());
+      else
       std::snprintf(line,sizeof(line),"%s clothing: extras off for the others' base layer (%s; %.0f m, %s; memory %u MB physical free; lacking: %s)",d.tag,
                     ClothingCategoryList(v.extras).c_str(),v.distance,v.on_screen ? "on screen" : "off screen",clothing_free_mb,ClothingCategoryList(base_lacking).c_str());
       ProbeLog(line);
     }
     d.clothing_upgrading=false;
-    d.clothing_tier=kBase; d.pool_redress=true; d.next_outfit_change=now+kSwapMs; d.next_clothes_check=0;
-    clothing_next_pool=now+kPoolGapMs;
+    // (kCore: no way back for a minute, so two players never trade their shoes back and forth.)
+    if(take.tier==kCore) { ++clothing_core_takes; d.upgrade_after=now+kUpgradeHoldMs; }
+    d.clothing_tier=take.tier; d.pool_redress=true; d.next_outfit_change=now+kSwapMs; d.next_clothes_check=0;
+    clothing_next_pool=now+(core_first ? kCoreGapMs : kPoolGapMs);
     return;
   }
   Remote& r=remotes[slots[change.index]];
@@ -8098,31 +9960,68 @@ void ClothingPoolTick(GuestScratch& scratch,uint64_t now) {
   if(logged++<100) {
     char line[400];
     std::snprintf(line,sizeof(line),"%s clothing: %s (%.0f m; memory %s)",r.tag,
-                  v.tier==kNone ? (change.tier==kBase ? "memory back: into its base layer" : "memory back: into its full outfit") :
+                  v.tier==kNone ? (change.tier==kBase ? "memory back: into its base layer" : change.tier==kCore ? "memory back: into its torso and legs" : "memory back: into its full outfit") :
                   v.tier==kFull && change.tier==kBase ? "into the base layer (beyond 80 m; a nearer player lacks what it wears outside it)" :
                   v.tier==kBase && change.tier==kFull ? "back into the full outfit" :
+                  v.tier==kCore && change.tier==kBase ? "back into its base layer (every top and trousers here are on)" :
+                  core_first ? ("dressed again: a free component or room for its "+ClothingCategoryList(v.core_lacking)).c_str() :
                   (v.lacking&free_cats) ? ("dressed again: free now: "+ClothingCategoryList(v.lacking&free_cats)).c_str() :
                   ("dressed again: room (a spare, an arena's tail or a new arena) for "+ClothingCategoryList(base_lacking ? v.base_lacking : v.lacking)).c_str(),
                   v.distance,ClothingShort(now) ? "short" : "enough");
     ProbeLog(line);
   }
-  r.clothing_upgrading=v.tier==kBase && change.tier==kFull && v.distance>kNearM;
+  // (A way back that comes up short waits, doubled each time: a far player's into its full outfit, anyone's out of kCore.)
+  r.clothing_upgrading=(v.tier==kBase && change.tier==kFull && v.distance>kNearM) || (v.tier==kCore && change.tier==kBase);
+  // (performance_review_2026-12-20 #2) So does a retry for room (none of what
+  // it lacks has a free component): ClothingNoteFit sees whether it put
+  // anything more on (clothing.h RoomGained, NextRoomHold).
+  {
+    const uint64_t retry_cats=core_first ? v.core_lacking : base_lacking ? v.base_lacking : v.lacking;
+    r.clothing_room_retry=v.tier!=kNone && !(v.tier==kFull && change.tier==kBase) && !(v.tier==kBase && change.tier==kFull) && !(v.tier==kCore && change.tier==kBase) &&
+                          retry_cats && !(retry_cats&free_cats);
+    if(r.clothing_room_retry) { r.room_lacking_before=r.clothing_short; r.room_kept_before=r.put_on.empty() ? 0u : r.put_on[0]; }
+  }
   r.clothing_tier=change.tier; r.pool_redress=true; r.next_outfit_change=now+kSwapMs; r.next_clothes_check=0;
-  clothing_next_pool=now+kPoolGapMs;
+  clothing_next_pool=now+(core_first ? kCoreGapMs : kPoolGapMs);
 }
 // The Clothing line (every 10 s while the pool is in use).
 std::string ClothingStatusText() {
   using namespace coopclothing;
   if(!clothing_pool || !clothing_started) return "";
   unsigned full=0, base=0, lacking=0, undressed=0, shed=0, base_short=0;
+  // Torso and legs first, as the game has them now (not as planned): the
+  // players shown (dressed 3 s ago or longer, not out past 130 m) whose outfit
+  // lists a top / trousers and whose record holds no loaded piece of one;
+  // those the plan left one off for memory, those the game left one off, and
+  // those in their torso and legs only.
+  unsigned shown=0, bare_torso=0, bare_legs=0, core_short=0, core_refused=0, core_only=0, hidden_now=0, first_hidden_now=0;
+  const uint64_t now=MonoMs();
   for(const Remote& r:remotes) {
-    if(!r.player_obj || !ResolveHuman(r.avatar)) continue;
+    const uint32_t obj=r.player_obj ? ResolveHuman(r.avatar) : 0;
+    if(!obj) continue;
     const uint64_t promoted=r.applied_worn==r.promoted_for ? r.clothing_promoted : 0;
     for(int c=0;c<kCategories;++c) if((r.clothing_short&Bit(c)) && BaseFor(c,promoted)) { ++base_short; break; }
+    if(r.clothing_short&r.clothing_ess) ++core_short;
+    if(r.clothing_refused&r.clothing_ess) ++core_refused;
+    if(r.clothing_tier==kCore) ++core_only;
+    if(r.bare_hidden && !r.first_hidden) ++hidden_now;
+    if(r.first_hidden) ++first_hidden_now;
+    if(!r.applied_worn.empty() && r.applied_worn.size()==1u+4u*r.applied_worn[0] && !r.dress_step && !r.pool_redress && !(r.far_m>0 && !r.far_back) &&
+       r.dressed_at && now-r.dressed_at>=3000) {
+      uint64_t worn=0, on=0;
+      for(unsigned i=0;i<r.applied_worn[0];++i) {
+        const uint8_t* b=&r.applied_worn[1+4*i];
+        worn|=Bit(WornItemCategory(uint32_t(b[0])<<24|uint32_t(b[1])<<16|uint32_t(b[2])<<8|b[3]));
+      }
+      uint16_t held[kCategories];
+      ClothingHeld(api->read_u32(obj+4484),held);
+      for(int c=0;c<kCategories;++c) if(held[c]) on|=Bit(c);
+      ++shown; bare_torso+=BareTorso(worn,on); bare_legs+=BareLegs(worn,on);
+    }
     if(r.clothing_tier==kNone) ++shed;
     else if(r.applied_worn.empty() || !PutOnCount(r)) ++undressed;
     else if(r.clothing_short) ++lacking;
-    else if(r.clothing_tier==kBase) ++base;
+    else if(r.clothing_tier==kBase || r.clothing_tier==kCore) ++base;   // (kCore: counted again as "in torso and legs only")
     else ++full;
   }
   std::string cats, no_place;
@@ -8136,11 +10035,22 @@ std::string ClothingStatusText() {
   const size_t spare=clothing_spare.size();
   char line[2400];
   const uint32_t low=clothing_low.Low(MonoMs());
-  std::snprintf(line,sizeof(line),"Clothing: %u players fully dressed, %u in the base layer, %u short of memory, %u undressed, %u with all items off for memory; %u lacking part of the base layer, extras taken off %u times for it (%u this window); pool %u components added (%.1f MB in use in %zu arenas, %zu buffers spare; %u components and %u arenas given back), physical free %s MB (lowest %s in 5 min with the arenas now, room for %u MB more%s); %u arena refusals (%u this window), %u component objects refused; dressings %u this window, dressing again held back %u times (memory epoch %u); no place %u%s; in use / in the ring: %s",
-                full,base,lacking,undressed,shed,base_short,clothing_takes,clothing_takes_window,clothing_added,clothing_bytes/1048576.0,clothing_arenas.size(),spare,clothing_given_back,clothing_arenas_freed,
-                clothing_free_mb==kUnknownMb ? "?" : std::to_string(clothing_free_mb).c_str(),low==kUnknownMb ? "?" : std::to_string(LowNowMb(low,ArenasBytes(clothing_arenas))).c_str(),
-                RoomMb(clothing_free_mb,low,ArenasBytes(clothing_arenas)),clothing_memory_low ? "; MEMORY LOW, giving back" : "",clothing_refusals,clothing_refusals_window,clothing_add_failed,
+  std::snprintf(line,sizeof(line),"Clothing: %u players fully dressed, %u in the base layer, %u short of memory, %u undressed, %u with all items off for memory; %u lacking part of the base layer, extras taken off %u times for it (%u this window); bare torso %u, bare legs %u of %u shown (a top or trousers left off for memory %u, by the game %u; %u in torso and legs only, taken down to them %u times; %u wear options changed%s); bare for %u updates while dressing (%u this window, %u spells; %u dressings took everything off, %u lost pieces put back without undressing, %u first dressings kept hidden for a top or trousers, %u hidden now); %u items refused by the game put on in another wear option (%u with none that fits), %u put on by their cut id%s; pool %u components added (%.1f MB in use in %zu arenas, %zu buffers spare; %u components and %u arenas given back), physical free %s MB (lowest %s in 5 min with the arenas now, room for %u MB more%s); %u arena refusals (%u this window), %u component objects refused; dressings %u this window, dressing again held back %u times (memory epoch %u); no place %u%s; in use / in the ring: %s",
+                full,base,lacking,undressed,shed,base_short,clothing_takes,clothing_takes_window,bare_torso,bare_legs,shown,core_short,core_refused,core_only,clothing_core_takes,clothing_wear_fixed,
+                clothing_core_first ? "" : "; clothing_core_first = 0",clothing_bare_updates,clothing_bare_window,clothing_bare_spells,clothing_full_again,clothing_lost_put_back,clothing_hidden_bare,hidden_now,
+                clothing_wear_retried,clothing_wear_stuck,clothing_cut_mapped,clothing_cut_ids ? "" : " (clothing_cut_ids = 0)",clothing_added,clothing_bytes/1048576.0,clothing_arenas.size(),spare,clothing_given_back,clothing_arenas_freed,
+                clothing_free_mb==kUnknownMb ? "?" : std::to_string(clothing_free_mb).c_str(),low==kUnknownMb ? "?" : std::to_string(LowNowMb(low,LowArenasBytes(clothing_arenas))).c_str(),
+                RoomMb(clothing_free_mb,low,LowArenasBytes(clothing_arenas)),clothing_memory_low ? "; MEMORY LOW, giving back" : "",clothing_refusals,clothing_refusals_window,clothing_add_failed,
                 clothing_dressings_window,clothing_held_back_window,clothing_epoch,clothing_no_place,no_place.c_str(),cats.empty() ? "none added" : cats.c_str());
+  // (performance_review_2026-12-20 #1, #2, #6)
+  {
+    unsigned detail_now=0;
+    for(const Remote& r:remotes) if(r.player_obj && ResolveHuman(r.avatar) && r.clothing_detail) ++detail_now;
+    const size_t at=std::strlen(line);
+    std::snprintf(line+at,sizeof(line)-at,"; first dressings queued %u (on in %.2f s on average, the longest %.2f s; their longest step %.1f ms); retries for room %u put something on, %u nothing (each then held back); small extras off for the distance on %u players (%u changes%s); %u components given back mid-session%s; bare before a first dressing %u updates (counted in 'bare for'); %u hidden now until their first dressing is on",
+                  clothing_first_done,clothing_first_done ? clothing_first_s/clothing_first_done : 0.0,clothing_first_max_s,clothing_first_step_ms,clothing_room_gained,clothing_room_held,
+                  detail_now,clothing_detail_changes,clothing_detail_m>0 ? "" : "; clothing_detail_m = 0",clothing_idle_given,clothing_idle_give_back_ms ? "" : " (clothing_idle_give_back_s = 0)",clothing_bare_undressed,first_hidden_now);
+  }
   // (memory_plan_12 section 1) The item sizes the pick saw, and phase B's guards.
   if(clothing_size_log || clothing_item_sized) {
     const ItemSizeStats& z=item_size;
@@ -8153,7 +10063,7 @@ std::string ClothingStatusText() {
                     z.trimmed,z.trim_bytes/1048576.0,z.grown,z.grow_failed,z.hidden,z.cleared,z.copy_short,z.copy_refused,z.copy_unreserved,z.stopped);
     }
   }
-  clothing_refusals_window=0; clothing_no_place=0; clothing_dressings_window=0; clothing_held_back_window=0; clothing_takes_window=0;
+  clothing_refusals_window=0; clothing_no_place=0; clothing_dressings_window=0; clothing_held_back_window=0; clothing_takes_window=0; clothing_bare_window=0;
   return line;
 }
 
@@ -8643,14 +10553,15 @@ void TakeWorldStateEvent(GuestScratch& scratch,const Event& e,bool from_host) {
 uint32_t ResolveObject(uint32_t handle,uint32_t size);
 constexpr uint32_t kItemRing=0x830972B4, kItemInfos=0x83AB7978;
 constexpr float kItemCopyM=80.0f, kItemDropM=120.0f;
-struct OwnedItem { Event drop; uint64_t lonely_since=0; };
+struct OwnedItem { Event drop; uint64_t lonely_since=0; float told[3]{}, last[3]{}; };   // (told: where the others have it; last: where it was a tick ago)
 std::unordered_map<uint32_t,OwnedItem> own_items;          // host (3.0 shared: every game): its loose items told to members
 std::unordered_map<uint32_t,uint64_t> items_seen;           // host: loose items seen, not told yet
 std::unordered_map<uint64_t,uint32_t> item_copies;          // member: (the owner, its handle) -> the copy's handle here
+std::unordered_map<uint64_t,std::array<float,3>> item_told;  // member: where the owner last said a copied item lies
 std::unordered_map<uint64_t,uint64_t> item_asked;           // member: copies asked for (when)
 inline uint64_t ItemKey(uint32_t owner,uint32_t handle) { return (uint64_t(owner)<<32)|handle; }
 unsigned item_copies_far=0, item_copies_owner_left=0;       // (2c, shared: 10 s with the Items line)
-int making_item_copy=0;
+int making_item_copy=0; unsigned items_told_again=0, items_put_right=0;
 unsigned items_told=0, item_copies_made=0, item_takes_sent=0, item_takes_granted=0, items_gone=0, item_drops_suppressed=0, item_takes_by_others_refused=0;
 uint32_t ItemObj(uint32_t h) { const uint32_t o=ResolveObject(h,312); return o && api->read_u32(o+72)==2 ? o : 0; }
 void DeleteItem(GuestScratch& scratch,uint32_t o) {
@@ -8675,9 +10586,22 @@ Event ItemDropEvent(uint32_t o) {
 // 82406A40, drugs 82406330. Never a collectible (824064A8: a CD is one of
 // each player's 60; the Mac crashed in the 2.2.21 test on "a CD collectable
 // registered") or a carried object (82405F00).
+// (mod.ini mission_anyone) A mission item - the key vk01's keyman drops - is
+// told apart by its touch handler too (82406B38): any player's touch runs the
+// script's set_mission_item_callback (824DB690, handle *0x827AD090). It lay on
+// the mission host's game alone, unseen by the others, and was refused to
+// their characters. Shared while the mission waits for one.
+extern bool mission_anyone;
+std::vector<uint32_t> mission_items_done;   // game thread: loose mission items a player's character took here
+struct AnyoneCounts { unsigned items_told=0, items_given=0, items_refused=0, items_missing=0, distances=0, distances_nearer=0; } anyone_n;
+bool MissionItem(uint32_t o) {
+  const uint32_t info=api->read_u32(o+212);
+  return Readable(info,72) && api->read_u32(info+68)==0x82406B38u;
+}
 bool SharedItemKind(uint32_t o) {
   const uint32_t info=api->read_u32(o+212);
   if(!Readable(info,72)) return false;
+  if(MissionItem(o)) return mission_anyone && share_missions && MissionActive();
   switch(api->read_u32(info+68)) {
     case 0x82405F98u: case 0x824067E8u: case 0x82406670u: case 0x82406948u: case 0x82406A40u: case 0x82406330u: return true;
     default: return false;
@@ -8691,6 +10615,8 @@ bool AnyPlayerNear(const float* pos,float r) {
 }
 // Host, every 250 ms: its loose items told, kept and removed.
 void ItemOwnerTick(GuestScratch& scratch,uint64_t now) {
+  for(uint32_t h:mission_items_done) if(const uint32_t o=ItemObj(h)) DeleteItem(scratch,o);
+  mission_items_done.clear();
   static uint64_t next=0, next_all=0;
   if(now<next) return;
   next=now+250;
@@ -8700,16 +10626,17 @@ void ItemOwnerTick(GuestScratch& scratch,uint64_t now) {
   uint32_t o=head;
   std::unordered_set<uint32_t> live, copies;
   for(auto& [key,local]:item_copies) copies.insert(local);   // (3.0 phase 2c, shared: another game's items here are its)
-  for(unsigned n=0, walked=0;o && n<64 && walked<1024 && Readable(o,312);++walked) {   // (review_phase2c L7: 64 of this game's own; copies don't count)
+  for(unsigned n=0, walked=0;o && n<256 && walked<1024 && Readable(o,312);++walked) {   // (this game's own; copies don't count. 64 until 2026-12-23: past that many on the street the rest lay on the owner's screen only)
     const uint32_t h=api->read_u32(o+68);
     if(!copies.count(h)) ++n;
-    if(api->read_u32(o+72)==2 && !api->read_u32(o+224) && !(api->read_u32(o+120)&0xF0000000u) && SharedItemKind(o) && !copies.count(h)) {
+    if(api->read_u32(o+72)==2 && !api->read_u32(o+224) && !(api->read_u32(o+120)&0xF0000000u) && SharedItemKind(o) && !copies.count(h) && (!MissionItem(o) || IsMissionHost())) {   // (a mirror's own mission item is its script's alone)
       live.insert(h);
       if(!own_items.count(h)) {
         auto [it,fresh]=items_seen.try_emplace(h,now);
-        if(!fresh && now-it->second>=1000) {   // (landed, and the game's 1 s pickup delay over)
+        if(!fresh && now-it->second>=300) {   // (1 s until 2026-12-23, for it to land: told again now once it rests elsewhere)
           OwnedItem oi; oi.drop=ItemDropEvent(o);
           api->write_u8(o+208,api->read_u8(o+208)|0x20);
+          for(int i=0;i<3;++i) oi.told[i]=oi.last[i]=api->read_f32(o+20+i*4);
           QueueEvent(oi.drop); ++items_told;
           own_items.emplace(h,oi); items_seen.erase(h);
         }
@@ -8725,16 +10652,36 @@ void ItemOwnerTick(GuestScratch& scratch,uint64_t now) {
     float pos[3]; for(int i=0;i<3;++i) pos[i]=api->read_f32(ob+20+i*4);
     if(AnyPlayerNear(pos,50.0f)) it->second.lonely_since=0;
     else if(!it->second.lonely_since) it->second.lonely_since=now;
-    else if(now-it->second.lonely_since>1000 || own_items.size()>48) {   // (the game's own 50 m rule, from every player)
+    else if(now-it->second.lonely_since>1000 || own_items.size()>192) {   // (the game's own 50 m rule, from every player)
       DeleteItem(scratch,ob); QueueEvent(Event{kEventItemGone,{it->first,255},0}); ++items_gone; it=own_items.erase(it); continue;
     }
-    if(all) QueueEvent(ItemDropEvent(ob));   // (for a member that joined meanwhile; copies made once)
+    // Rolled on or blown away since it was told (4 to 15 m, a fifth of the items lying about in a fight): told again once it rests.
+    auto apart=[&](const float* q){ float d=0; for(int i=0;i<3;++i) d+=(pos[i]-q[i])*(pos[i]-q[i]); return d; };
+    const bool rests=apart(it->second.last)<0.03f*0.03f, moved=apart(it->second.told)>0.4f*0.4f;
+    std::memcpy(it->second.last,pos,sizeof(pos));
+    if(moved && rests) { std::memcpy(it->second.told,pos,sizeof(pos)); ++items_told_again; }
+    if(all || (moved && rests)) QueueEvent(ItemDropEvent(ob));   // (all: for a member that joined meanwhile; copies made once)
     ++it;
   }
 }
 void MakeItemCopy(GuestScratch& scratch,const Event& e) {
   const uint64_t key=ItemKey(e.origin,e.a[0]);
-  if(item_copies.count(key)) { if(ItemObj(item_copies[key])) return; item_copies.erase(key); }
+  // (Told every 5 s; a copy that rolled to a rest of its own is put right once for each spot its owner tells, not each time.)
+  std::array<float,3> told_now; std::memcpy(told_now.data(),&e.a[2],12);
+  bool same_spot=false;
+  if(const auto t=item_told.find(key); t!=item_told.end()) { float d=0; for(int i=0;i<3;++i) d+=(t->second[i]-told_now[i])*(t->second[i]-told_now[i]); same_spot=d<=0.4f*0.4f; }
+  if(!same_spot && (item_told.size()<1024 || item_told.count(key))) item_told[key]=told_now;
+  if(const auto have=item_copies.find(key); have!=item_copies.end()) {
+    if(const uint32_t o=ItemObj(have->second)) {
+      if(same_spot) return;   // (here already: made again where its owner has it now, when that is another spot)
+      float p[3], d=0; std::memcpy(p,&e.a[2],12);
+      for(int i=0;i<3;++i) { const float m=p[i]-api->read_f32(o+20+i*4); d+=m*m; }
+      if(!(d>0.4f*0.4f) || !std::isfinite(d)) return;
+      if(const auto asked=item_asked.find(key); asked!=item_asked.end() && MonoMs()-asked->second<1000) return;   // (just asked for by this player)
+      DeleteItem(scratch,o); ++items_put_right;
+    }
+    item_copies.erase(key);
+  }
   const uint32_t index=e.a[1]&0xFFFF;
   if(index>=4096 || !(world_mode_shared || WorldStreamSeen())) return;
   float pos[3]; std::memcpy(pos,&e.a[2],12);
@@ -8819,6 +10766,19 @@ void TakeItemEvent(GuestScratch& scratch,const Event& e,bool from_host) {
     const auto it=own_items.find(e.a[0]);
     const uint32_t o=it!=own_items.end() ? ItemObj(e.a[0]) : 0;
     if(!o) return;
+    if(MissionItem(o) && mission_anyone && IsMissionHost()) {   // (the script hears of it as of this player's own pickup)
+      const uint32_t taker=AvatarObjOf(e.origin);
+      ++replicated_depth; scratch.ctx.r3.u64=taker; scratch.ctx.r4.u64=o;
+      bool given=taker && scratch.Call(0x824090E8) && scratch.ctx.r3.u32!=0;
+      if(const uint32_t player=api->read_u32(0x8309ABEC); !given && Readable(player,4252)) { scratch.ctx.r3.u64=player; scratch.ctx.r4.u64=o; given=scratch.Call(0x824090E8) && scratch.ctx.r3.u32!=0; }   // (it isn't here or can't take it: for it, this game's player)
+      --replicated_depth;
+      char line[140]; std::snprintf(line,sizeof(line),"Mission item %08X asked for by slot %u: %s",e.a[0],unsigned(e.origin),given ? "taken here, the mission's callback runs" : "the game refused it"); ProbeLog(line);
+      if(given) ++anyone_n.items_given; else { ++anyone_n.items_refused; return; }
+      if(ItemObj(e.a[0])) DeleteItem(scratch,ItemObj(e.a[0]));
+      own_items.erase(it);
+      QueueEvent(Event{kEventItemGone,{e.a[0],uint32_t(e.origin)},0}); ++item_takes_granted; ++items_gone;
+      return;
+    }
     DeleteItem(scratch,o); own_items.erase(it);
     QueueEvent(Event{kEventItemGone,{e.a[0],uint32_t(e.origin)},0}); ++item_takes_granted; ++items_gone;
     return;
@@ -8836,10 +10796,76 @@ void TakeItemEvent(GuestScratch& scratch,const Event& e,bool from_host) {
 }
 // 824090E8(human, item): the one give path (walking over it, the button).
 WmlGuestFunction original_item_touch=nullptr;
+// (mod.ini mission_anyone) An object a mission placed (its script record at
+// +224) lies in every game that runs the mission, each its own: a joiner took
+// its own copy, and the mission host's script, whose on_pickup decides, never
+// heard of it (its game also refuses the object to another player's character,
+// ItemTouchHook). The mission host is told by the object's script name (its
+// record +80, the hash 824C1980 looks up) and gives its own copy to that
+// player's character: 824090E8 then runs the script's on_pickup (record +116).
+bool mission_anyone=true;               // mod.ini mission_anyone = 1
+bool MirrorsMission();                  // (with the missions)
+uint32_t MissionHashNow();
+bool TellMissionItem(WmlContext* c,uint8_t* b,uint32_t item) {
+  const uint32_t record=api->read_u32(item+224);
+  if(!mission_anyone || !MirrorsMission() || !record || !Readable(record,120)) return false;
+  const uint32_t name=api->read_u32(record+80), human=uint32_t(api->get_r(c,3));
+  original_item_touch(c,b);
+  if(human!=api->read_u32(0x8309ABEC) || !uint32_t(api->get_r(c,3))) return true;
+  if(MissionHost()<kSlots) { QueueEventTo(Event{kEventMissionItem,{name,MissionHashNow()},0},MissionHost()); ++anyone_n.items_told; }
+  char line[160]; std::snprintf(line,sizeof(line),"Mission object %08X picked up here: the mission host (slot %u) is told",name,unsigned(MissionHost())); ProbeLog(line);
+  return true;
+}
+void TellObjectGone(uint32_t name) { if(connected.load() && IsMissionHost()) QueueEvent(Event{kEventMissionItem,{name,MissionHashNow(),1},0}); }
+void TakeMissionItem(GuestScratch& scratch,const Event& e,uint32_t avatar,const char* who) {
+  const bool gone=e.a[2]==1;   // (the mission host says it is taken: this game's own copy goes, without its callback)
+  if(!mission_anyone || !MissionActive() || e.a[1]!=MissionHashNow() || (gone ? e.origin!=MissionHost() || !MirrorsMission() : !IsMissionHost())) return;
+  const uint32_t head=api->read_u32(0x8370F8CC);
+  uint32_t record=0;
+  for(uint32_t r=head, guard=0;r && guard<1024 && Readable(r,120);++guard) { if(api->read_u32(r+80)==e.a[0]) { record=r; break; } r=api->read_u32(r+76); if(r==head) break; }
+  const uint32_t kept=record ? api->read_u32(record+84) : 0;
+  uint32_t o=kept && Readable(kept,312) && api->read_u32(kept+72)==2 && api->read_u32(kept+224)==record ? kept : 0;
+  if(!o) for(uint32_t i=api->read_u32(kItemRing), first=i, guard=0;i && guard<256 && Readable(i,312);++guard) { if(record && api->read_u32(i+224)==record) { o=i; break; } i=api->read_u32(i+204); if(i==first) break; }
+  if(gone) { if(o && !(api->read_u32(o+120)&0xF0000000u) && api->read_u32(api->read_u32(0x8309ABEC)+2408)!=o) {   /* (not the one this player carries) */ DeleteItem(scratch,o); char l[120]; std::snprintf(l,sizeof(l),"Mission object %08X taken by a player: this game's own copy removed",e.a[0]); ProbeLog(l); } return; }
+  if(record && api->read_u32(record+116)==0xFFFFFFFFu) return;   // (nothing waits for it - a weapon laid out: every game has its own, the mission host's stays for its player)
+  char line[260];
+  if(!o || (api->read_u32(o+120)&0xF0000000u)) {
+    ++anyone_n.items_missing;
+    std::snprintf(line,sizeof(line),"Mission object %08X taken by %s: not here (record %08X, object %08X%s)",e.a[0],who,record,o,o ? ", hidden" : ""); ProbeLog(line);
+    return;
+  }
+  const uint32_t handler=api->read_u32(api->read_u32(o+212)+68), callback=api->read_u32(record+116);
+  ++replicated_depth;
+  scratch.ctx.r3.u64=avatar; scratch.ctx.r4.u64=o;
+  bool given=avatar && scratch.Call(0x824090E8) && scratch.ctx.r3.u32!=0, own=false;
+  // Its character isn't here (it is far from this player) or can't take it (full, dead, seated): this game's player
+  // takes it, or the mission would wait for an object its player already has.
+  if(const uint32_t player=api->read_u32(0x8309ABEC); !given && Readable(player,4252)) { scratch.ctx.r3.u64=player; scratch.ctx.r4.u64=o; given=own=scratch.Call(0x824090E8) && scratch.ctx.r3.u32!=0; }
+  --replicated_depth;
+  if(given) { ++anyone_n.items_given; TellObjectGone(e.a[0]); } else ++anyone_n.items_refused;
+  std::snprintf(line,sizeof(line),"Mission object %08X taken by %s: %s (touch handler %08X, its script's on_pickup %08X)",e.a[0],who,
+    own ? "given to this game's player for them, the mission's on_pickup runs" : given ? "given to its character here, the mission's on_pickup runs" : "the game refused it",handler,callback);
+  ProbeLog(line);
+}
 void ItemTouchHook(WmlContext* c,uint8_t* b) {
   const uint32_t human=uint32_t(api->get_r(c,3)), item=uint32_t(api->get_r(c,4));
   if(!share_items || !connected.load() || replicated_depth || !Readable(item,312) || !Readable(human,72)) { original_item_touch(c,b); return; }
-  if(IsAvatarHandle(api->read_u32(human+68))) { api->set_r(c,3,0); ++item_takes_by_others_refused; return; }   // (another player's character: its own game asks)
+  if(IsAvatarHandle(api->read_u32(human+68))) {   // (another player's character: its own game asks)
+    // (mission_anyone) But an object the mission waits for (its script record's on_pickup, +116) is taken here at
+    // once when their character stands on it: the script gets its answer whatever their own game's copy did.
+    const uint32_t record=api->read_u32(item+224);
+    const bool placed=record && Readable(record,120) && api->read_u32(record+116)!=0xFFFFFFFFu, loose=!record && MissionItem(item) && api->read_u32(0x827AD090)!=0xFFFFFFFFu;
+    if(mission_anyone && IsMissionHost() && share_missions && MissionActive() && (placed || loose)) {
+      const uint32_t name=placed ? api->read_u32(record+80) : api->read_u32(item+68), callback=placed ? api->read_u32(record+116) : api->read_u32(0x827AD090);
+      original_item_touch(c,b);
+      const bool given=uint32_t(api->get_r(c,3))!=0;
+      if(given) { ++anyone_n.items_given; if(placed) TellObjectGone(name); else mission_items_done.push_back(name); } else ++anyone_n.items_refused;   // (a loose one the game left lying goes at the next item update: its callback once)
+      static uint64_t next_line=0;
+      if(const uint64_t now=MonoMs(); given || now>=next_line) { next_line=now+2000; char line[200]; std::snprintf(line,sizeof(line),"Mission object %08X: another player's character stands on it here: %s (on_pickup %08X)",name,given ? "taken, the mission's on_pickup runs" : "the game refused it",callback); ProbeLog(line); }
+      return;
+    }
+    api->set_r(c,3,0); ++item_takes_by_others_refused; return;
+  }
   const uint32_t h=api->read_u32(item+68);
   if(!hosting.load() || world_mode_shared) {   // (3.0 phase 2c, shared: a copy is asked of its owner; this game's own item as the host's)
     for(auto& [key,local]:item_copies) if(local==h) {
@@ -8849,10 +10875,15 @@ void ItemTouchHook(WmlContext* c,uint8_t* b) {
       api->set_r(c,3,0);
       return;
     }
+    if(TellMissionItem(c,b,item)) return;
     if(!world_mode_shared) { original_item_touch(c,b); return; }
   }
+  // (area mode's host comes here too)
   const bool owned=own_items.count(h)!=0;
+  const uint32_t own_record=api->read_u32(item+224);
+  const uint32_t own_name=mission_anyone && IsMissionHost() && MissionActive() && own_record && Readable(own_record,120) && api->read_u32(own_record+116)!=0xFFFFFFFFu ? api->read_u32(own_record+80) : 0;
   original_item_touch(c,b);
+  if(own_name && uint32_t(api->get_r(c,3))) TellObjectGone(own_name);   // (this player took the mission's object: the others' own copies go)
   if(owned && uint32_t(api->get_r(c,3))) { own_items.erase(h); QueueEvent(Event{kEventItemGone,{h,uint32_t(my_slot.load())},0}); ++items_gone; }
 }
 // Member: no drops of its own for copies of the host's people (the host's come as items).
@@ -8883,7 +10914,8 @@ void CashDropHook(WmlContext* c,uint8_t* b) {   // 8245A630(human, ...)
   if(!copy) --cash_own;
   cash_of_copy=was;
 }
-bool CashNotOurs() { return world_mode_shared ? cash_of_copy || (!cash_own && (world_boom_depth || copy_fire_replay_depth || fire_replay_depth)) : true; }
+bool WorldShown();
+bool CashNotOurs() { return world_mode_shared ? cash_of_copy || (!cash_own && (world_boom_depth || copy_fire_replay_depth || fire_replay_depth)) : cash_of_copy || WorldShown(); }   // (area mode, away from the host: this game's own people, whose money is its player's; it was held back too, no one there dropped any)
 void CoinsHook(WmlContext* c,uint8_t* b) { if(CopyDrops() && CashNotOurs()) { api->set_r(c,3,0); ++item_drops_suppressed; return; } original_coins(c,b); }
 void BigMoneyHook(WmlContext* c,uint8_t* b) { if(CopyDrops() && CashNotOurs()) { api->set_r(c,3,0); ++item_drops_suppressed; return; } original_big_money(c,b); }
 // 2.4: 824739D8(human, ...) drops a person's gun (death, knockdown,
@@ -8898,7 +10930,7 @@ unsigned copy_guns_removed=0, copy_guns_unfound=0;
 void ItemRingHandles(std::unordered_set<uint32_t>& out) {
   const uint32_t head=api->read_u32(kItemRing);
   uint32_t o=head;
-  for(unsigned n=0;o && n<128 && Readable(o,312);++n) { out.insert(api->read_u32(o+68)); o=api->read_u32(o+204); if(o==head) break; }
+  for(unsigned n=0;o && n<1024 && Readable(o,312);++n) { out.insert(api->read_u32(o+68)); o=api->read_u32(o+204); if(o==head) break; }
 }
 void GunDropHook(WmlContext* c,uint8_t* b) {
   const uint32_t h=uint32_t(api->get_r(c,3));
@@ -8907,7 +10939,7 @@ void GunDropHook(WmlContext* c,uint8_t* b) {
   original_gun_drop(c,b);
   const uint32_t head=api->read_u32(kItemRing);
   uint32_t o=head; bool found=false;
-  for(unsigned n=0;o && n<128 && Readable(o,312);++n) {
+  for(unsigned n=0;o && n<1024 && Readable(o,312);++n) {
     const uint32_t ih=api->read_u32(o+68), info=api->read_u32(o+212);
     if(!before.count(ih) && api->read_u32(o+72)==2 && Readable(info,72) && api->read_u32(info+68)==0x82405F98u && copy_gun_drops.size()<64) { copy_gun_drops.push_back(ih); found=true; }
     o=api->read_u32(o+204); if(o==head) break;
@@ -8923,7 +10955,7 @@ void CarriedDropHook(WmlContext* c,uint8_t* b) { if(CopyDrops() && CopyOfHostPer
 // Session over (or this member out of the host's area): the copies go, the host's items go back to the game's rules.
 void ItemsEnd(GuestScratch& scratch) {
   for(auto& [host_h,local]:item_copies) if(const uint32_t o=ItemObj(local)) DeleteItem(scratch,o);
-  item_copies.clear(); item_asked.clear();
+  item_copies.clear(); item_asked.clear(); item_told.clear(); mission_items_done.clear();
   for(auto& [h,oi]:own_items) if(const uint32_t o=ItemObj(h)) api->write_u8(o+208,api->read_u8(o+208)&~0x20);
   own_items.clear(); items_seen.clear();
 }
@@ -9109,10 +11141,56 @@ void ReplayClimb(GuestScratch& scratch,Remote& r,uint32_t avatar,const Event& e,
 void HoldPedEvent(const Event& e,uint64_t now);
 void PlayHeldPedEvents(GuestScratch& scratch,uint64_t now);
 void MoverEvent(GuestScratch& scratch,const Event& e,uint64_t now);
-void MoverTick(uint64_t now);
+void MoverTick(uint64_t now); void PropsDownTick(GuestScratch& scratch,uint64_t now);
 void PlayHitFx(GuestScratch& scratch,const Event& e,uint32_t player);
+// Round 2: a reload or taunt of theirs that the character has in its set but
+// can't start now (82444F88 refuses in deep water, 82469718, and an "only when
+// free" one, r6 0, while another action's track still plays): kept per player
+// and tried again every update, action_wait ms at most; dropped when it lies
+// or gets up, and when a later action of theirs plays first. (Before: only at
+// their next state change within 400 ms, r.pending_action, as other actions
+// still are.)
+struct WaitingAction { Event e; uint64_t since=0, until=0; unsigned tries=0; };
+std::array<WaitingAction,kSlots> waiting_actions{};
+void RetryWaitingActions(GuestScratch& scratch,uint64_t now) {
+  for(int s=0;s<kSlots;++s) {
+    WaitingAction& w=waiting_actions[s];
+    if(!w.until) continue;
+    Remote& r=remotes[s];
+    const uint32_t avatar=AvatarObjOf(s), id=w.e.a[0];
+    const bool gone=!avatar || !(api->read_u32(avatar+216)&0x4000);
+    const bool down=!gone && (api->read_u32(avatar+780) || api->read_u32(avatar+516)==8 || now<r.getup_until);
+    bool played=false;
+    if(!gone && !down && now<w.until) {
+      if(r.emote_set && id<0x10000) BorrowEmoteSet(scratch,r,avatar,id+227);
+      scratch.ctx.r3.u64=avatar; scratch.ctx.r4.u64=id; scratch.ctx.r5.u64=w.e.a[1];
+      scratch.ctx.r6.u64=w.e.a[2]; scratch.ctx.r7.u64=w.e.a[3];
+      UnpackActionFloats(scratch,w.e);
+      scratch.ctx.r10.u64=api->read_u32(0x820144B4);
+      ++replicated_depth;
+      played=scratch.Call(0x82444F88) && scratch.ctx.r3.u32;
+      --replicated_depth;
+      ++w.tries;
+      if(!played) continue;
+      ++actions_played; r.motion.held_action=int32_t(id);
+      if(!r.motion.jumping) r.motion.action_until=std::max(r.motion.action_until,now+600);
+      ++act_played; ++act_waited_played;
+      if(ReloadActionId(id)) ++act_played_reloads;
+      if(TauntActionId(id)) ++act_played_taunts;
+    } else ++act_wait_gave_up;
+    static LogBudget budget;
+    if(budget.Take(now,12)) {
+      char line[200];
+      std::snprintf(line,sizeof(line),"Action %02X on %s%s%s: %s after %llu ms (%u tries)%s",id,r.tag,ReloadActionId(id)?", a reload":"",TauntActionId(id)?", a taunt":"",
+                    played?"playing":"given up",static_cast<unsigned long long>(now-w.since),w.tries,played?"":gone?", the character is gone":down?", it lies or gets up":", still refused");
+      ProbeLog(line);
+    }
+    w.until=0;
+  }
+}
 void ApplyEvents(GuestScratch& scratch,uint64_t now) {
   PlayHeldPedEvents(scratch,now);
+  RetryWaitingActions(scratch,now);
   for(auto it=told_wrecks.begin();it!=told_wrecks.end();) {
     const uint32_t v=ResolveVehicle(it->first);
     if(!v || now>it->second) { it=told_wrecks.erase(it); continue; }
@@ -9168,6 +11246,7 @@ void ApplyEvents(GuestScratch& scratch,uint64_t now) {
     // 2.2.16: held for the copy's follow delay, so they start where the
     // owner's person started them (they played ~130 ms before the position
     // they belong to; P2).
+    if(e.kind==kEventPedAim) { if(from_owner) TakePedAim(e,now); continue; }
     if(e.kind==kEventPedAction || e.kind==kEventPedCall || e.kind==kEventPedReact) { if(from_owner) HoldPedEvent(e,now); continue; }
     // Our player's crimes and arrests seen in their game (2.1).
     if(e.kind==kEventNotoriety) { if(share_police) ApplyCrime(scratch,e,r.tag); continue; }
@@ -9177,7 +11256,10 @@ void ApplyEvents(GuestScratch& scratch,uint64_t now) {
     if(e.kind==kEventHitBy) { if(world_mode_shared) hit_by[e.origin]=HitBy{e.a[0],e.a[1],now}; continue; }   // (2c: for the next damage event from that game)
     if(e.kind==kEventHitFrom) { if(world_mode_shared && e.a[0]<kSlots) hit_from[e.origin]=HitFrom{uint8_t(e.a[0]),e.a[1]!=0,e.a[2],e.a[3],now}; continue; }   // (phase 3: the next damage event from that game is a forwarded one)
     if(e.kind==kEventMissionLock) { if(world_mode_shared && share_missions) TakeMissionLock(e,now); continue; }   // (2c: the mission lock)
+    if(e.kind==kEventSpawner) { if(e.origin<kSlots) world_spawner_off[e.origin]=e.a[0]==0; continue; }   // (shared: the spawn veto's)
     if(e.kind==kEventRoster) { if(from_host && !IsSessionHost()) TakeRoster(e,now); continue; }   // (3.0: the player list's round trips)
+    if(e.kind==kEventLevelDeath) { TakeLevelDeath(scratch,e); continue; }
+    if(e.kind==kEventActivityScore) { if(share_activity_scores && share_missions) TakeActivityScore(scratch,e,now); continue; }   // (issue #92)
     if(e.kind==kEventCarDamage) {   // (2.2 A/9: a member's bullet on a car of this game's world; 2c: or a round of one of its people)
       uint32_t by=avatar;
       const HitBy hb=hit_by[e.origin];
@@ -9205,6 +11287,11 @@ void ApplyEvents(GuestScratch& scratch,uint64_t now) {
     if(e.kind==kEventMissionCarsOn || e.kind==kEventMissionCars) { TakeMissionCarsEvent(e,e.origin==MissionHost(),e.origin,now); continue; }   // (2.4, mission_cars; 2c: the mission host's)
     if(e.kind==kEventModelRoom) { TakeModelRoom(e,e.origin,now); continue; }   // (2.4, the shared model budget)
     if(e.kind==kEventItemDrop || e.kind==kEventItemTake || e.kind==kEventItemGone) { TakeItemEvent(scratch,e,from_host); continue; }   // (2.2.19)
+    if(e.kind==kEventMissionItem) { TakeMissionItem(scratch,e,avatar,r.tag); continue; }   // (mission_anyone)
+    if(e.kind==kEventMissionSync) { if(IsMissionHost() && share_missions && MissionActive() && e.a[0]==MissionHashNow()) MissionSyncFor(e.origin); continue; }
+    if(e.kind==kEventMissionTrigger) { TakeMissionTrigger(e,now); continue; }   // (mission_anyone)
+    if(e.kind==kEventMissionMover) { MissionTriggersTick(scratch,now); TakeMissionMover(scratch,e,avatar,r.tag); continue; }   // (mission_anyone)
+    if(e.kind==kEventMissionAsleep || e.kind==kEventMissionDeath) { TakeMissionSleeper(scratch,e,now); continue; }   // (mission_anyone)
     if(e.kind==kEventMover) { MoverEvent(scratch,e,now); continue; }   // (2.2.20: a level prop another game knocked over)
     if(e.kind==kEventPedStyle) { if(from_owner) TakePedStyle(e); continue; }   // (2.2.15: put on in WorldApplyPerson)   // (2.2.11: a world door they kicked or pushed open)
     if(e.kind==kEventCarWrecked) {   // (2.2.8: wrecked where it was decided: here too, tried each update for 10 s)
@@ -9263,6 +11350,7 @@ void ApplyEvents(GuestScratch& scratch,uint64_t now) {
     if(e.kind==kEventPedDamage || e.kind==kEventPlayerHitByPed) {
       if(!std::isfinite(e.f) || e.f<-2 || e.f>100000) continue;
       uint32_t victim=0, attacker=0;
+      bool by_player=false;   // (the sender's own player's hit, not one of its people's or one it passes on)
       if(e.kind==kEventPedDamage) {   // owner: another game hit one of our people (3.0: by its NetId, at any epoch)
         const HitBy by=hit_by[e.origin]; hit_by[e.origin]=HitBy{};
         uint32_t named=0; const bool forwarded=HitFromNow(e.origin,now,named);   // (phase 3: forwarded by the person's old owner, the attacker the one it names; taken whether or not the hit applies here: review_phase3 L5)
@@ -9274,6 +11362,7 @@ void ApplyEvents(GuestScratch& scratch,uint64_t now) {
           if(attacker) ++npc_hits_applied; else ++npc_hits_no_attacker;
         }
         if(forwarded) attacker=named;
+        by_player=!forwarded && !(by.at && now-by.at<1000);
       } else {                        // one of the owner's people hit us (3.0: the attacker by its NetId, the sender's)
         if(!from_owner || !Readable(player,4488)) continue;
         victim=player; attacker=ResolveHuman(NetPersonLocal(e.a[0],coopworld::TagOfShortWord(e.a[7]),false,e.origin));
@@ -9284,10 +11373,48 @@ void ApplyEvents(GuestScratch& scratch,uint64_t now) {
       scratch.ctx.r8.u64=e.a[4]; scratch.ctx.r9.u64=e.a[5]; scratch.ctx.r10.u64=e.a[6];
       scratch.ctx.f1.f64=e.f;
       api->write_u8(scratch.ctx.r1.u32+87,uint8_t(e.a[7])); api->write_u8(scratch.ctx.r1.u32+95,uint8_t(e.a[7]>>8));
+      // (issue #92, mod.ini mission_credit) 824470D0 drops a hit on a person
+      // that is invulnerable (+212 bit 0) unless it may be hurt by "the player"
+      // (+216 0x00100000: turn_invulnerable(name, true), the kill targets of
+      // vk01, lc03, lc05, vk05, tss02) and the attacker is this game's own
+      // player or one of its followers (8244742C: 820C6A58(*0x8309ABEC,
+      // attacker)); and one on a script person with byte +3620 bit 1 unless
+      // 823FEC48(attacker) (824473D4: this game's player alone). Another
+      // player's character passes neither, so its hits never counted here and
+      // the script's on_death never came. For that player's own hit the bit is
+      // off around the call (the attacker stays its character: the killer, the
+      // reactions and on_take_damage's "#PLAYER#" are right); a person
+      // invulnerable to everyone (+216 bit clear: Julius, Dex) stays so.
+      const uint32_t victim_handle=api->read_u32(victim+68);
+      bool open_inv=false, open_local=false; float health_before=0;
+      if(mission_credit && by_player && e.kind==kEventPedDamage && Readable(victim,4252)) {
+        open_inv=(api->read_u32(victim+212)&1) && (api->read_u32(victim+216)&0x00100000u);
+        open_local=attacker && api->read_u32(victim+224)==2 && api->read_u32(victim+3628) && (api->read_u8(victim+3620)&2);
+        health_before=api->read_f32(victim+1912);
+        if(open_inv) api->write_u32(victim+212,api->read_u32(victim+212)&~1u);
+        if(open_local) api->write_u8(victim+3620,uint8_t(api->read_u8(victim+3620)&~2u));
+      }
       ++replicated_depth;
       const bool ok=scratch.Call(0x824470D0);
       --replicated_depth;
       if(ok) ++ped_hits_applied;
+      if(open_inv || open_local) {
+        const bool still=Readable(victim,4252) && api->read_u32(victim+68)==victim_handle;   // (the same object: its script's flags back as they were)
+        if(still && open_inv) api->write_u32(victim+212,api->read_u32(victim+212)|1u);
+        if(still && open_local) api->write_u8(victim+3620,uint8_t(api->read_u8(victim+3620)|2u));
+        const float health_after=still ? api->read_f32(victim+1912) : 0.0f;
+        const bool killed=health_before>0.0f && !(health_after>0.0f);
+        if(open_inv) ++credit_n.opened; else ++credit_n.local_only;
+        if(killed) ++credit_n.kills;
+        static unsigned logged=0;
+        if(killed || logged<40) {
+          ++logged;
+          char name[46]="?"; if(still) ModelName(victim,name,sizeof(name));
+          char line[260]; std::snprintf(line,sizeof(line),"Mission credit: %s's hit on %s (person %08X) let through here (%s): %.1f damage, health %.1f -> %.1f%s",r.tag,name,victim_handle,
+            open_inv ? "it is invulnerable except to the player, turn_invulnerable(name, true)" : "a script person only this game's player could hurt",e.f,health_before,health_after,killed ? ": killed, the mission's on_death counts it" : "");
+          ProbeLog(line);
+        }
+      }
       // The client's punch lands here as damage only: the person didn't
       // flinch on the host (nor, as the host decides reactions, on the
       // client). Play the game's own hit reaction from the client's side when
@@ -9422,15 +11549,23 @@ void ApplyEvents(GuestScratch& scratch,uint64_t now) {
       ++replicated_depth;
       const bool played=scratch.Call(0x82444F88) && scratch.ctx.r3.u32;
       --replicated_depth;
-      if(played) { ++actions_played; m.held_action=int32_t(e.a[0]); }
+      // (server-1 test: counted by kind and by why it was refused, for the "Actions:" line)
+      const bool no_set=!played && (e.a[0]>=0x10000 || !InAnimSet(scratch,avatar,e.a[0]+227));
+      // (round 2: a reload or taunt it has waits and is tried each update, RetryWaitingActions; a later action that plays ends the wait)
+      const bool waits=!played && !no_set && action_wait_ms>0 && (ReloadActionId(e.a[0]) || TauntActionId(e.a[0]));
+      if(played) { ++actions_played; m.held_action=int32_t(e.a[0]); waiting_actions[e.origin].until=0; }
+      else if(waits) { waiting_actions[e.origin]=WaitingAction{e,now,now+uint64_t(action_wait_ms),0}; r.pending_action.kind=0; }
       else { r.pending_action=e; r.pending_action_until=now+400; }
       if(!m.jumping) m.action_until=std::max(m.action_until,now+600);
-      static unsigned logged=0;
-      if(logged++<40) {
-        char line[160];
-        // (3.0: why, when refused: not in the character's set, or busy)
-        const char* why=played ? "" : e.a[0]>=0x10000 || !InAnimSet(scratch,avatar,e.a[0]+227) ? (r.emote_set ? " (not in the character's set nor their emote's)" : r.emote_set_hash ? " (not in the character's set; their emote's set isn't known here)" : " (not in the character's set)") : " (the character is busy)";
-        std::snprintf(line,sizeof(line),"Action %02X on %s: %s%s",e.a[0],r.tag,played?"playing":"refused",why);
+      if(played) { ++act_played; if(ReloadActionId(e.a[0])) ++act_played_reloads; if(TauntActionId(e.a[0])) ++act_played_taunts; }
+      else { ++(no_set ? act_refused_set : act_refused_busy); if(!no_set && !e.a[2]) ++act_refused_free; act_last_refused=e.a[0]; }
+      static LogBudget budget;   // (was 40 lines a session: none left for the test's reload)
+      if(budget.Take(now,12)) {
+        char line[240];
+        // (3.0: why, when refused: not in the character's set, or busy; round 2: an "only when free" one (r6 0, the idle moves) is left out, a reload or taunt waits)
+        const char* why=played ? "" : no_set ? (r.emote_set ? " (not in the character's set nor their emote's)" : r.emote_set_hash ? " (not in the character's set; their emote's set isn't known here)" : " (not in the character's set)") :
+                        waits ? " (the character can't start it now: tried again each update)" : !e.a[2] ? " (the character is busy and the action is an only-when-free one: left out)" : " (the character is busy)";
+        std::snprintf(line,sizeof(line),"Action %02X on %s: %s%s%s%s",e.a[0],r.tag,played?"playing":"refused",why,ReloadActionId(e.a[0])?", a reload":"",TauntActionId(e.a[0])?", a taunt":"");
         ProbeLog(line);
       }
     } else if(e.kind==kEventCall && avatar && (api->read_u32(avatar+216)&0x4000) &&
@@ -9543,6 +11678,7 @@ void ApplyEvents(GuestScratch& scratch,uint64_t now) {
           ++replicated_depth;
           const bool played=scratch.Call(0x82444F88) && scratch.ctx.r3.u32;
           --replicated_depth;
+          if(played) { ++act_played; if(ReloadActionId(pa.a[0])) ++act_played_reloads; if(TauntActionId(pa.a[0])) ++act_played_taunts; }
           static unsigned logged=0;
           if(logged++<30) { char line[120]; std::snprintf(line,sizeof(line),"Action %02X on %s, after its state change: %s",pa.a[0],r.tag,played?"playing":"refused"); ProbeLog(line); }
         }
@@ -9723,7 +11859,7 @@ void TogglePlayerCopy(GuestScratch& scratch,uint32_t player) {
   uint8_t worn[256];
   const unsigned length=ReadWorn(scratch,player,worn,sizeof(worn));
   coopclothing::Fit fit;   // (3.0: the clothing pool's components for it, after the other players' base layers)
-  uint16_t reserve[coopclothing::kCategories];
+  uint16_t reserve[coopclothing::kReserveSlots];
   const unsigned unknown=clothing_pool ? ClothingBaseReserve(nullptr,reserve) : 0;
   const std::vector<uint8_t> on=clothing_pool ? ClothingPlan(scratch,api->read_u32(player_copy+4484),worn,length,coopclothing::kFull,fit,"Player copy",reserve,0,unknown) : std::vector<uint8_t>(worn,worn+length);
   char line[120];
@@ -10020,8 +12156,34 @@ struct PlayerSwap {
 thread_local int parked_member_depth=0;
 thread_local uint32_t parked_real_player=0;
 WmlGuestFunction original_parked_spawn=nullptr;
+// (shared, parked_shared) Every game had its own parked cars: they stood on one screen and not on the other, in every
+// comparison of 2026-12-24. A spot is filled by the game whose player is nearest, as people's and traffic's; the record is
+// refused here (the game puts it in state 4) and asked again by ParkedSpotsAgain once it is this game's.
+std::set<uint32_t> parked_yielded;                                  // game thread: records refused so
+unsigned parked_vetoed=0, parked_on_copy=0, parked_again=0;         // 10 s
+bool ParkedRecordPos(uint32_t rec,float* p) {
+  if(!Readable(rec,108)) return false;
+  const uint32_t q=api->read_u32(rec+4), at=q ? q+4 : rec+8;
+  if(!Readable(at,12)) return false;
+  for(int i=0;i<3;++i) p[i]=api->read_f32(at+4*i);
+  return std::isfinite(p[0]+p[1]+p[2]);
+}
+bool WorldVetoOn(); int WorldSpawnSlot(const float* p,float reach); int WorldSlotHere(); bool ParkedCopyAt(const float* p);
+constexpr float kVetoReachParked=110.0f;   // (made within 80 m of the player, from the camera's eye)
 void ParkedSpawnHook(WmlContext* c,uint8_t* b) {
   if(block_parked.load() && connected.load()) { ++parked_refused; api->set_r(c,3,0); return; }
+  if(parked_shared && !parked_member_depth && WorldVetoOn()) {
+    const uint32_t rec=uint32_t(api->get_r(c,4)), out=uint32_t(api->get_r(c,3)); float p[3];
+    if(ParkedRecordPos(rec,p)) {
+      const int s=WorldSpawnSlot(p,kVetoReachParked);
+      const bool theirs=s!=WorldSlotHere() && s>=0, there=!theirs && ParkedCopyAt(p);
+      if(theirs || there) {
+        ++(theirs ? parked_vetoed : parked_on_copy); parked_yielded.insert(rec);
+        if(Readable(out,1)) api->write_u8(out,0);   // (as its own refusals)
+        api->set_r(c,3,0); return;
+      }
+    }
+  }
   PlayerSwap unswap(parked_member_depth ? parked_real_player : 0);
   original_parked_spawn(c,b);
 }
@@ -10035,7 +12197,7 @@ void VehicleCreateHook(WmlContext* c,uint8_t* b) {
   original_vehicle_create(c,b);
   WorldCarMade(uint32_t(api->get_r(c,3)),source);   // (into the world registry, 2.2)
   WorldMadeForCar(uint32_t(api->get_r(c,3)),source);
-  if(!connected.load() || hosting.load() || making_car || (source!=7 && source!=3)) return;
+  if(!connected.load() || (hosting.load() && !world_mode_shared) || making_car || (source!=7 && source!=3)) return;
   const uint32_t handle=uint32_t(api->get_r(c,3));
   if(!ResolveVehicle(handle)) return;
   if(share_missions && source==7 && MissionActive() && own_mission_cars.size()<64) own_mission_cars.insert(handle);   // (2.4: this game's own mission's vehicle, hidden for the host's; 3.0: any setting, a twin of a car a player sat in)
@@ -10131,6 +12293,34 @@ void AuditCarLists(uint32_t player,uint64_t now) {
       CarCheckLog(what,0);
     }
   }
+}
+// A person deleted while its car, too far off to have physics, still listed it
+// as getting in: once the car came near, 8253BF08 set it up and 825570C8 seated
+// the list's people - this one had no animation any more, and 82440200 looped
+// for good (the joiner froze 7 s after a mission, 2026-12-23, in ordinary
+// traffic). It comes off the list when it is deleted, and whoever is gone all
+// the same is taken off before the game seats the list.
+unsigned DropGoneRiders(uint32_t v,uint32_t gone) {   // (gone: that one; 0: everyone who isn't in this game any more)
+  const uint32_t list=v+52132;
+  int32_t n=int32_t(api->read_u32(list));
+  if(n<=0 || n>8) return 0;
+  unsigned dropped=0;
+  for(int32_t i=0;i<n;) {
+    const uint32_t h=api->read_u32(list+4+uint32_t(i)*20);
+    const bool person=h && Readable(h,4252) && api->read_u32(h+72)==1;
+    if(gone ? h!=gone : person && api->read_u32(h+68) && api->read_u32(h+568)) { ++i; continue; }   // (what 82440200 needs: its animation; not ResolveHuman, which leaves out this player, nor the object table, which doesn't have someone being made yet)
+    static unsigned logged=0;
+    if(logged++<30) { char line[300]; std::snprintf(line,sizeof(line),"Car %08X (%s) still listed someone who is gone as getting in (%s): taken off (seating it froze the game)",api->read_u32(v+68),CarKind(api->read_u32(v+68)),RiderText(h).c_str()); ProbeLog(line); }
+    for(int32_t k=i;k+1<n;++k) for(uint32_t w=0;w<20;w+=4) api->write_u32(list+4+uint32_t(k)*20+w,api->read_u32(list+4+uint32_t(k+1)*20+w));
+    api->write_u32(list,uint32_t(--n)); ++dropped;
+  }
+  return dropped;
+}
+WmlGuestFunction original_seat_list=nullptr;
+void SeatListHook(WmlContext* c,uint8_t* b) {   // 825570C8(car + 52132)
+  const uint32_t list=uint32_t(api->get_r(c,3)), v=list-52132;
+  if(connected.load() && Readable(list,4) && api->read_u32(list) && Readable(v,kVehicleSize) && api->read_u32(v+72)==5) DropGoneRiders(v,0);
+  original_seat_list(c,b);
 }
 void VehicleRemoveHook(WmlContext* c,uint8_t* b) {
   const uint32_t v=uint32_t(api->get_r(c,3)), list=v+52132;
@@ -10531,7 +12721,7 @@ void SendCarParts(uint64_t key,uint32_t v,bool full) {
   auto it=car_parts_sent.find(key);
   if(it==car_parts_sent.end()) {
     bool broken=!cur.dents.empty();
-    for(uint32_t i=0;i<cur.count;++i) broken=broken || (cur.part[i]&15);
+    for(uint32_t i=0;i<cur.count;++i) broken=broken || (cur.part[i]&15) || (cur.part[i]>>4)<15;   // (a knock with no dent to see too: its hit points decide when it breaks)
     if(!broken) return;   // (nothing broken: nothing to tell)
     CarPartsOut o;
     // From what the game that decided it before sent (it shows here): only what broke since goes out.
@@ -10542,7 +12732,7 @@ void SendCarParts(uint64_t key,uint32_t v,bool full) {
   std::vector<CarDent> fresh;
   for(auto& d:cur.dents) if(full || !HasDent(s.p.dents,d)) fresh.push_back(d);
   bool news=s.gen_due || full || s.p.count!=cur.count;
-  for(uint32_t i=0;i<cur.count;++i) news=news || ((cur.part[i]&15)&~(s.p.part[i]&15));
+  for(uint32_t i=0;i<cur.count;++i) news=news || ((cur.part[i]&15)&~(s.p.part[i]&15)) || (cur.part[i]>>4)<(s.p.part[i]>>4);
   if(!news && fresh.empty()) return;
   if(fresh.size()>kMaxDents) fresh.erase(fresh.begin(),fresh.end()-kMaxDents);
   uint32_t owner=uint32_t(key>>32);
@@ -10917,6 +13107,9 @@ constexpr uint32_t kPedDensity=0x827AD064;   // set_ped_density
 // People the ambient spawner owns (the same test as its counter 8240DB70):
 // none of the mission / persona flags at +120.
 // No hit points left (+1912, as get_current_hit_points reads them).
+// The most hit points a person has: a whole number at +1908, while the hit points at +1912 are a float. Read as a float it is
+// next to nothing: everyone handed over to another game was left with no health to speak of (2026-12-24).
+float PersonMostHp(uint32_t obj) { const int32_t most=int32_t(api->read_u32(obj+1908)); return most>0 && most<1000000 ? float(most) : 1.0e6f; }
 bool PersonDead(uint32_t obj) {
   return api->read_f32(obj+1912)<=0.0f;
 }
@@ -10961,6 +13154,9 @@ struct SharedPed {
   uint8_t anim_seen=0xFF, anim_applied=0xFF; uint64_t anim_since=0;
   uint64_t next_anim=0;
   uint64_t action_until=0;   // an action from the host plays; don't walk it around
+  uint8_t aim_kind=0, aim_origin=0, aim_from=0xFF; uint32_t aim_at=0; uint64_t aim_told=0;   // whom its owner's person aims at (kEventPedAim)
+  uint64_t next_sunk=0, held_up_until=0; unsigned sunk=0, sunk_times=0;   // under its path here: looked at next, looks in a row; held at its place until (no floor there yet), how often
+  uint64_t fall_since=0, fall_next=0; float fall_y=0;   // in the falling / landing state here since, looked at next, height then
   uint64_t lying_since=0;    // (2.4, F5) lying or getting up here since: left to the game's ragdoll and get-up
   bool hold_weapon=false;     // (2.4) that action is a weapon one: the body stays pinned to the path
   uint16_t host_action=0xFFFF;  // what the host's person is playing now
@@ -11005,12 +13201,16 @@ void UnstickPlayer(GuestScratch& scratch,uint32_t player) {
 bool CrewCharacter(uint32_t handle) { uint32_t car, seat; return WorldCrewSeat(handle,car,seat); }
 bool OurCharacter(uint32_t handle) { return WorldPersonId(handle,true)!=0; }
 SharedPed* WorldPerson(uint32_t handle,uint32_t tag,bool full,uint8_t owner);
+SharedPed* WorldPedOf(uint32_t handle);
 void ForWorldPeople(const std::function<void(uint64_t,SharedPed&)>& fn);
 // The person a kEventPedAction / Call / React names (its tag: the Event comment), a copy of the sender's.
 SharedPed* EventPerson(const Event& e) {
   if(e.kind==kEventPedAction) return WorldPerson(e.a[4],e.a[5],true,e.origin);
   if(e.kind==kEventPedCall) return WorldPerson(e.a[1],coopworld::TagOfShortWord(e.a[7]),false,e.origin);
   return WorldPerson(e.a[0],coopworld::TagOfShortWord(e.a[1]),false,e.origin);
+}
+void TakePedAim(const Event& e,uint64_t now) {
+  if(SharedPed* sp=EventPerson(e)) { sp->aim_kind=uint8_t(e.a[1]&15); sp->aim_origin=uint8_t(e.a[1]>>4&15); sp->aim_from=e.origin; sp->aim_at=e.a[2]; sp->aim_told=now; }
 }
 // 2.2.16: the host's people's events wait for the copy's follow delay (P2), in order.
 struct HeldPedEvent { Event e; uint64_t at; };
@@ -11057,16 +13257,18 @@ void FollowCorpse(GuestScratch& scratch,SharedPed& sp,uint32_t obj,const float* 
   const bool still=now-sp.corpse_moved>=1500;
   sp.next_corpse=now+(still ? 1000 : 250);
   const int32_t slot=int32_t(api->read_u32(obj+784));
-  if(!api->read_u32(obj+780)) return;
+  const bool limp=api->read_u32(obj+780)!=0;
   float d[3], g2=0;
   for(int i=0;i<3;++i) { d[i]=host[i]-api->read_f32(obj+20+i*4); g2+=d[i]*d[i]; }
   // (fades fix 2, TEST-3.0-6d607dde findings 3 / 7) Lying with its ragdoll
   // slot gone to a newer fall (12 slots: 139 kills left corpses 5-10 m off
   // for 20-40 s): once the owner's lies still, put there once while off this
   // screen (the teleport 8243E6F8, its pose as it lies).
-  if(slot<0 || slot>=12) {
-    if(still && !sp.corpse_put && g2>2.0f*2.0f && !OnThisScreen(scratch,obj)) {
-      sp.corpse_put=true;
+  // (2026-12-23, a fight of 170: bodies "slightly off". Off this screen from 0.5 m on, on it from 1 m, 3 times at most
+  // for one resting place; the same for one lying without a ragdoll.)
+  if(!limp || slot<0 || slot>=12) {
+    if(still && sp.corpse_snaps<3 && g2>0.5f*0.5f && (g2>1.0f || !OnThisScreen(scratch,obj))) {
+      ++sp.corpse_snaps; sp.corpse_put=true;
       const uint32_t pos=scratch.data()+1300, matrix=scratch.data()+1316;
       for(unsigned i=0;i<3;++i) api->write_f32(pos+i*4,host[i]);
       api->write_f32(pos+12,0);
@@ -11094,6 +13296,27 @@ void FollowCorpse(GuestScratch& scratch,SharedPed& sp,uint32_t obj,const float* 
     scratch.ctx.r3.u64=uint32_t(slot); scratch.ctx.r4.u64=v; scratch.ctx.r5.u64=1; scratch.Call(0x82267AF0);
     ++corpses_pushed;
   }
+}
+// A copy made on a slope, before the ground was there, went into the falling / landing state (+516 4 or 6, its landing move
+// on the legs) and never came out of it: it stood or ran in that pose for good (4 of 84 people, test of 2026-12-23).
+// Not really falling (under 3 m a second) for 1.5 s: back to normal.
+unsigned falls_unstuck=0;
+void UnstickFall(GuestScratch& scratch,SharedPed& sp,uint32_t obj,uint64_t now) {
+  const uint32_t state=api->read_u32(obj+516);
+  if((state!=4 && state!=6) || api->read_u32(obj+780) || api->read_u32(obj+2496)) { sp.fall_since=0; return; }   // (not held off by a hold: those are renewed for as long as the owner's person plays something, and 7 of 8 put in it by hand stayed)
+  const float y=api->read_f32(obj+24);
+  if(!sp.fall_since) { sp.fall_since=now; sp.fall_y=y; sp.fall_next=now+250; return; }
+  if(now<sp.fall_next) return;
+  if(std::fabs(y-sp.fall_y)>0.75f) sp.fall_since=now;
+  sp.fall_y=y; sp.fall_next=now+250;
+  if(now-sp.fall_since<1500) return;
+  sp.fall_since=0; ++falls_unstuck;
+  static unsigned logged=0;
+  if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"Person %08X stood in the falling state %u (action %d) without falling: back to normal (%u so far)",api->read_u32(obj+68),state,int32_t(api->read_u32(obj+756)),falls_unstuck); ProbeLog(line); }
+  ++applying_ped_call; ++replicated_depth;
+  if(int32_t(api->read_u32(obj+756))!=-1) { scratch.ctx.r3.u64=obj; scratch.ctx.r4.u64=1; scratch.ctx.f1.f64=0.1; scratch.Call(0x82445778); }
+  scratch.ctx.r3.u64=obj; scratch.ctx.r4.u64=0; scratch.ctx.r5.u64=0; scratch.Call(0x82441308);
+  --replicated_depth; --applying_ped_call;
 }
 // A dead copy about to fall, standing over 1 m from the host's person (the
 // path runs behind it; a fall tried again later): put there first.
@@ -11192,12 +13415,29 @@ void ApplyPedAction(GuestScratch& scratch,const Event& e,uint64_t now) {
     ProbeLog(line);
   }
 }
+unsigned ped_get_ups=0, ped_states_refused=0, people_sunk=0;
 void ApplyPedCall(GuestScratch& scratch,const Event& e,uint64_t now) {
   if(!WorldViews() || (e.a[0]!=0x824497F0u && e.a[0]!=0x82441308u)) return;
   SharedPed* const sp=EventPerson(e);   // (the world stream's copy: 2.2)
   if(!sp || sp->dead) return;
   const uint32_t obj=ResolveHuman(sp->handle);
   if(!obj || !(api->read_u32(obj+216)&0x4000)) return;
+  // State 8 (down: 15 its ragdoll, 16 / 17 getting up) belongs to the knockdown 824497F0 and the get-up 82449FE0, which
+  // also change the character's shape, its spot and its ragdoll. The owner's 8/16 alone, on a copy still in its
+  // ragdoll, ended that within two updates at height 0 with no ground under it: about 1 of 20 people in a fight fell
+  // through the city on the members' screens (test of 2026-12-23: 3 of 3 such get-ups). Now the copy gets up itself.
+  if(e.a[0]==0x82441308u && e.a[2]==8 && (e.a[6]&63)==0) {
+    const uint32_t part=e.a[3], down=api->read_u32(obj+780);
+    if(part==15 && !down) { ++ped_states_refused; return; }
+    if(part==16 || part==17) {
+      if(!down || api->read_u32(obj+516)!=8 || api->read_u32(obj+520)!=15 || int32_t(api->read_u32(obj+784))<0) { ++ped_states_refused; return; }
+      scratch.ctx.r3.u64=obj; scratch.ctx.r4.u64=1;
+      ++applying_ped_call; ++replicated_depth; scratch.Call(0x82449FE0); --replicated_depth; --applying_ped_call;
+      api->write_u32(obj+1924,0xFFFFFFFFu);   // (its own timer to get up: done, as 82463A28 leaves it)
+      ++ped_get_ups; sp->action_until=std::max(sp->action_until,now+700); sp->hold_weapon=false;
+      return;
+    }
+  }
   // Arguments: an offset into the person itself (1), the owner's player (2:
   // its character here; 3.0: the sender's), a client's
   // player (3: slot in a[7], this game's own player when it is us), another
@@ -12206,7 +14446,7 @@ unsigned quota_hook_calls=0;   // (10 s: the rebuilds seen; one a world update c
 void QuotaHook(WmlContext* c,uint8_t* b) {   // 8241BE28()
   { PlayerSwap swap(GangQuotaTarget()); if(swap.on) ++gang_quota_steered; original_quota(c,b); }
   ++quota_hook_calls;
-  if(!api->read_u8(0x8370D991)) QuotaAfterRebuild(MonoMs());
+  if(!api->read_u8(0x8370D991)) { SpreadLooks(); QuotaAfterRebuild(MonoMs()); }
   else QuotaCutsceneKeep();
 }
 // 8242A540(&position, &facing) at 8242ABA0's call (LR 8242AC94), for the group the spawners serve next.
@@ -13539,6 +15779,29 @@ void UpdateHook(WmlContext* raw,uint8_t* base) {
                       shots_held[kHeldInCar].exchange(0),shots_held[kHeldOther].exchange(0),throws_played.exchange(0),releases_played.exchange(0));
         ProbeLog(line);
       }
+      // (server-1 test) This player's trigger: one kEventFire per fire call
+      // that used a round; a single-trigger gun fires once a pull (82470A50's
+      // latch ammo+12 0x80 and its refire timer), so shots over pulls means
+      // more pulls were made, not shots played twice there.
+      if(const uint32_t pulls=trigger_pulls.exchange(0), idle=fire_calls_idle.exchange(0); pulls || idle) {
+        std::snprintf(line,sizeof(line),"Trigger: %u pulls of this player's (releases after a fire call), %u fire calls that fired nothing (latched, refire timer, raising the gun, reloading)",pulls,idle);
+        ProbeLog(line);
+      }
+      if(act_sent.load() || act_sent_calls.load() || act_played.load() || act_refused_set.load() || act_refused_busy.load() || taunts_refused.load() || reloads_asked.load() || mag_refills.load() || act_wait_gave_up.load()) {
+        const uint32_t refused=act_refused_set.load()+act_refused_busy.load();
+        // (round 2: jumps and whether a jump key was seen; what the reload requests did; others' reloads / taunts played after waiting)
+        std::snprintf(line,sizeof(line),"Actions: %u of this player's sent (reloads %u, taunts %u, in a melee move %u, jumps %u of them with no jump key seen %u) and %u punch / attack calls, taunt keys refused here %u, "
+                      "reloads asked %u (no reload played: filled at once %u; magazines filled between shots with no reload %u); other players': %u played here (reloads %u, taunts %u, after waiting %u), "
+                      "%u refused (not in the character's set %u, busy %u of them only-when-free ones left out %u, given up waiting %u; last %02X)",
+                      act_sent.exchange(0),act_sent_reloads.exchange(0),act_sent_taunts.exchange(0),act_sent_melee.exchange(0),jumps_own.exchange(0),jumps_no_key.exchange(0),act_sent_calls.exchange(0),taunts_refused.exchange(0),
+                      reloads_asked.exchange(0),reloads_no_anim.exchange(0),mag_refills.exchange(0),
+                      act_played.exchange(0),act_played_reloads.exchange(0),act_played_taunts.exchange(0),act_waited_played.exchange(0),refused,act_refused_set.exchange(0),act_refused_busy.exchange(0),act_refused_free.exchange(0),act_wait_gave_up.exchange(0),refused ? act_last_refused.load() : 0u);
+        ProbeLog(line);
+      }
+      if(const uint32_t armed=guns_armed.exchange(0), away=guns_put_away.exchange(0), raised=guns_raised.exchange(0); armed) {
+        std::snprintf(line,sizeof(line),"Guns in hand: other players' characters armed here in %u updates, of them the gun put away by the game %u (+2328), raised %u",armed,away,raised);
+        ProbeLog(line);
+      }
       if(hitfx_sent.load() || hitfx_played.load() || hitfx_unresolved.load() || hitfx_far.load()) {
         std::snprintf(line,sizeof(line),"Blood: %u sent, %u played here, %u for no one else (a person only this game has), %u not here, %u too far from the shooter's spot, %u over the cap",
                       hitfx_sent.exchange(0),hitfx_played.exchange(0),hitfx_unshared.exchange(0),hitfx_unresolved.exchange(0),hitfx_far.exchange(0),hitfx_capped.exchange(0));
@@ -13677,10 +15940,10 @@ void UpdateHook(WmlContext* raw,uint8_t* base) {
         icons_sent=icon_snapshots_sent=icon_snapshots_in=own_icons_held=own_effects_held=own_icons_swept=icon_adds_refused=0; }
       // 2.4 (diagnostics = 1): the other players' name tags.
       if(log_diagnostics && (tags_drawn || tag_calls_failed)) {
-        std::snprintf(line,sizeof(line),"Name tags: drawn %u, out of range or off screen %u; draw calls failed %u since the start",tags_drawn,tags_culled,tag_calls_failed);
+        std::snprintf(line,sizeof(line),"Name tags: drawn %u (moved up to clear a nearer one's %u), out of range or off screen %u, in range past name_tag_max %u; draw calls failed %u since the start",tags_drawn,tags_stacked,tags_culled,tags_over_max,tag_calls_failed);
         ProbeLog(line);
       }
-      tags_drawn=tags_culled=0;
+      tags_drawn=tags_culled=tags_stacked=tags_over_max=0;
       // 3.0 (diagnostics = 1): the player list.
       if(log_diagnostics && (list_frames || list_opens || list_menu_backs || list_calls_failed)) {
         std::snprintf(line,sizeof(line),"Player list: shown %u frames, Back held in the world %u times, passed to a menu %u times; draw calls failed %u since the start",list_frames,list_opens,list_menu_backs,list_calls_failed);
@@ -13740,28 +16003,108 @@ void DumpPeople(uint32_t player) {
 // a while after VK01's pass (its end sequence), and each time co-op started
 // VK01 here again ("didn't start here (trying again)", busy 1): the joiner in
 // a half-started mission of its own, its title cut off at the top.
+// (server-1) The age of a stamp by an update's clock: one taken after that clock was read (the network thread's
+// last state packet, a MonoMs() later in the same update) is 0 ms old, not 2^64. The plain difference made the
+// mission host's flag read stale for one update whenever a state packet came in between ("mission ended" and
+// "back" 12 ms apart in the logs, most on long updates: a mission's start, its cutscene): each time the mirror's
+// state was reset and its end-of-mission sweep ran once in the middle of the mission.
+inline uint64_t MsSince(uint64_t now,uint64_t then) { return now>then ? now-then : 0; }
+// (server-1) Log and screen wording: with the mission lock (shared) the game whose mission runs is the mission
+// host, on a dedicated server never the session host; in an area session it is the host.
+const char* MhCap() { return world_mode_shared ? "Mission host" : "Host"; }
+const char* MhThe() { return world_mode_shared ? "the mission host" : "the host"; }
+std::string SlotName(int slot);
+std::string MhName() { const uint8_t h=MissionHost(); return world_mode_shared && h<kSlots ? SlotName(h) : std::string(world_mode_shared ? "The mission host" : "Host"); }   // (on screen: the player's name)
 uint32_t passed_mission_hash=0;
+bool WorldRelayHold(uint64_t now);
 bool HostMissionActive(uint64_t now) {
   static uint64_t last_seen_active=0, gap_until=0;
   static uint32_t active_hash=0;
-  const bool flag=host_mission.load() && now-mission_state_seen.load()<3000;
+  const bool flag=host_mission.load() && MsSince(now,mission_state_seen.load())<3000;
   const uint32_t hash=host_mission_hash.load();
+  // (Shared) While the session host's relay is quiet or a new one links everyone again, the mission host's silence
+  // isn't its own: its mission goes on here as it was (every mirror tore its mission people down after 3 s).
+  static bool last_answer=false;
   if(passed_mission_hash && hash && hash!=passed_mission_hash) passed_mission_hash=0;
-  if(passed_mission_hash && hash==passed_mission_hash) { last_seen_active=0; return false; }
+  // The same mission again (a Map Studio one tried twice in a row; the hash doesn't change): the mission host's flag
+  // off for 5 s, its end sequence is through. It stayed barred here for the rest of the session.
+  static uint64_t idle_since=0;
+  if(!passed_mission_hash || flag || MsSince(now,mission_state_seen.load())>=3000) idle_since=0;
+  else if(!idle_since) idle_since=now;
+  else if(MsSince(now,idle_since)>=5000) { passed_mission_hash=0; idle_since=0; }
+  if(passed_mission_hash && hash==passed_mission_hash) { last_seen_active=0; last_answer=false; return false; }
+  if(world_mode_shared && last_answer && MissionHost()<kSlots && Present(MissionHost()) && MsSince(now,mission_state_seen.load())>=3000 && WorldRelayHold(now)) { last_seen_active=now; return true; }
   if(flag && hash && active_hash && hash!=active_hash) gap_until=now+500;  // a new mission
   if(flag && hash) active_hash=hash;
-  if(now<gap_until) { last_seen_active=0; return false; }
+  if(now<gap_until) { last_seen_active=0; last_answer=false; return false; }
   if(flag) last_seen_active=now;
-  return share_missions && last_seen_active && now-last_seen_active<5000 && now-mission_state_seen.load()<3000;
+  last_answer=share_missions && last_seen_active && MsSince(now,last_seen_active)<5000 && MsSince(now,mission_state_seen.load())<3000;
+  return last_answer;
 }
 
 // Joiner: brought next to the host when the host starts a mission (once the
 // host's cutscene is over), and again if left far behind during it.
+// (server-1, mod.ini mission_return) A mirroring player the mission brought over is left at the failure spot,
+// far from what it was doing (the game does the same to the mission's own player, who chose to play it). Put
+// back where it stood when the mission started, with the game's teleport as "goto"; not from a car, dead or
+// busted, and not within 30 m. A passed mission leaves everyone where it ended.
+// (server-2) The test's mirror was never put back and logged nothing: (1) the spot was dropped by "a gap of 2 s
+// in this function's calls = a new session" (UpdateMissionFollow), which a mission cutscene's load is (2021 ms
+// with no update at VK01's start, 2007 and 2970 ms at its retry); the session's end clears it (MissionLockEnd).
+// (2) Only a player co-op's own follow had moved counted, but the mirrored mission's script moves it first
+// (teleport("#PLAYER#") after the opening cutscene): whoever moved it, the 30 m test says whether it was.
+// The spot is noted when the mission host's mission comes on (UpdateMissionFollow, before anything moves this
+// player) and when it starts here (UpdateMissionMirror), whichever comes first. `keep`: a spot already noted
+// for this mission stays (the mission's flag flickered, or it started again before the move back: a retry).
+void MirrorNoteSpot(uint32_t player,uint32_t hash,bool keep,const char* when) {
+  if(!mission_return || !Readable(player,400)) return;
+  char line[220];
+  if(mirror_from_set && keep && (mirror_from_hash==hash || !mirror_from_hash || !hash)) {
+    if(hash) mirror_from_hash=hash;
+    if(mirror_return_at) {
+      mirror_return_at=0;
+      std::snprintf(line,sizeof(line),"Mission %08X (%s) again before this player was put back: the spot noted at its first start is kept (%.1f %.1f %.1f)",hash,when,mirror_from[0],mirror_from[1],mirror_from[2]); ProbeLog(line);
+    }
+    return;
+  }
+  for(unsigned i=0;i<3;++i) mirror_from[i]=api->read_f32(player+20+i*4);
+  for(unsigned i=0;i<9;++i) mirror_from_rows[i]=api->read_f32(player+32+i*4);
+  mirror_from_set=true; mirror_brought=false; mirror_return_at=0; mirror_from_hash=hash;
+  std::snprintf(line,sizeof(line),"Mission %08X (%s): this player's spot noted for mission_return (%.1f %.1f %.1f%s)",hash,when,mirror_from[0],mirror_from[1],mirror_from[2],
+    ResolveVehicle(api->read_u32(player+2496)) ? ", in a car" : "");
+  ProbeLog(line);
+}
+void MirrorReturn(GuestScratch& scratch,uint32_t player,uint64_t now) {
+  const bool had=mirror_from_set, brought=mirror_brought;
+  mirror_from_set=mirror_brought=false;
+  if(!mission_return) return;
+  if(!had || !Readable(player,4252)) { ProbeLog(!had ? "Mission over here: this player not put back: no spot was noted at the mission's start" : "Mission over here: this player not put back: its character can't be read now"); return; }
+  const float dx=mirror_from[0]-api->read_f32(player+20), dz=mirror_from[2]-api->read_f32(player+28), d=std::sqrt(dx*dx+dz*dz);
+  const char* why=d<30.0f ? "within 30 m of it" : ResolveVehicle(api->read_u32(player+2496)) ? "in a car" :
+                  api->read_f32(player+1912)<=0.0f ? "dead" : (api->read_u8(player+3592)&0x20) ? "busted" : nullptr;
+  bool ok=false;
+  if(!why) {
+    const uint32_t pos=scratch.data()+1300, matrix=scratch.data()+1316;
+    for(unsigned i=0;i<3;++i) api->write_f32(pos+i*4,mirror_from[i]+(i==1 ? 0.1f : 0.0f));
+    api->write_f32(pos+12,0);
+    for(unsigned i=0;i<9;++i) api->write_f32(matrix+i*4,mirror_from_rows[i]);
+    ok=MoveHuman(scratch,player,pos,matrix,0,true);
+    if(ok && d>100.0f) actors_blocked_until=std::max<uint64_t>(actors_blocked_until,now+1000);   // (as the move to the mission: the area there still loads)
+    mirror_returned=ok;
+  }
+  char line[260]; std::snprintf(line,sizeof(line),"Mission over here: this player put back where it stood before the mission (%.1f %.1f %.1f, %.0f m away; %s): %s%s",
+    mirror_from[0],mirror_from[1],mirror_from[2],d,brought ? "co-op's follow moved it in the mission" : "only the mission itself moved it",why ? "not moved, " : ok ? "done" : "refused",why ? why : "");
+  ProbeLog(line);
+}
 void UpdateMissionFollow(GuestScratch& scratch,uint32_t player,uint64_t now) {
   // This only runs while connected: a gap means a new session.
   static uint64_t last_run=0;
   static bool join_move=false;
-  if(now-last_run>2000) join_move=share_missions;
+  // (server-2) Not a new session's sign for mission_return: a mission cutscene's load is such a gap (2 s and more
+  // with no update), and it dropped the spot noted at the mission's start; MissionLockEnd clears it when the
+  // session is over. Shared: no joining move either. There is no host to stand by, and "the host" below is the
+  // mission host, so the armed move went off the moment another game took the mission lock, before the spot was noted.
+  if(now-last_run>2000) join_move=share_missions && !world_mode_shared;
   last_run=now;
   static bool was_active=false, pending=false, after_cutscene=false;   // (2.4: after_cutscene - only the host's cutscene asked for this move)
   static uint64_t next_catch_up=0;
@@ -13772,15 +16115,44 @@ void UpdateMissionFollow(GuestScratch& scratch,uint32_t player,uint64_t now) {
   static uint64_t ended_at=0; static uint32_t ended_hash=0;
   if(active && !was_active) {
     const bool again=ended_hash && ended_hash==host_mission_hash.load() && now-ended_at<20000;
-    if(!again) { pending=true; after_cutscene=false; ProbeLog("Host started a mission; bringing this player over after the cutscene"); }
-    else ProbeLog("Host's mission back (its end sequence): carried on");
+    if(!again || mirror_returned) { pending=true; after_cutscene=false; }   // (mission_return: put back after its failure, the retry within 20 s brings this player over again)
+    mirror_returned=false;
+    { char line[120]; std::snprintf(line,sizeof(line),!again ? "%s started a mission; bringing this player over after the cutscene" : "%s's mission back (its end sequence): carried on",MhCap()); ProbeLog(line); }
+    // (mission_return) Where this player stands now, before the follow below or the mission's script moves it:
+    // put back there if the mission fails or its host leaves.
+    MirrorNoteSpot(player,host_mission_hash.load(),again || mirror_return_at!=0,"the mission host's mission came on");
   }
   static bool host_cut_was=false;
   const bool host_cut=host_cutscene.load();
   if(active && host_cut_was && !host_cut) { pending=true; after_cutscene=true; }  // after each of the host's cutscenes (2.4: only when far, below)
   host_cut_was=host_cut;
-  if(!active && was_active) { ended_at=now; ended_hash=host_mission_hash.load(); ProbeLog("Host's mission ended"); }
+  if(!active && was_active) {
+    ended_at=now; ended_hash=host_mission_hash.load();
+    // (What dropped it, for the log: the flag itself, or no state packet for 3 s.)
+    char line[160]; std::snprintf(line,sizeof(line),"%s's mission ended (its flag %s, its last state %llu ms old)",MhCap(),host_mission.load() ? "on" : "off",(unsigned long long)MsSince(now,mission_state_seen.load())); ProbeLog(line);
+  }
   was_active=active;
+  // A player who died or was arrested in the mission wakes up far from it, and nothing brought it back (its own
+  // game's mission failure is held): brought next to the mission host once, 3 s after it stands again.
+  {
+    static bool was_down=false; static uint64_t back_at=0;
+    const bool down=Readable(player,4252) && (api->read_f32(player+1912)<=0.0f || (api->read_u8(player+3592)&0x20));
+    if(!active) back_at=0;
+    else if(was_down && !down) back_at=now+3000;
+    was_down=down;
+    if(back_at && now>=back_at && !down && !CutscenePlaying() && !host_cut) { back_at=0; pending=true; after_cutscene=false; ProbeLog("Mission: this player is up again after its death or arrest: brought back to the mission"); }
+  }
+  // (mission_return) After a failure or the mission host leaving: once the mission is over here (its end takes
+  // up to 4 s, then MissionFailTidy) and the mission host's isn't running again (a retry brings this player over anyway).
+  if(mirror_return_at && now>=mirror_return_at) {
+    const bool host_on=host_mission.load() && MsSince(now,mission_state_seen.load())<3000;
+    if(!MissionActive() && !mirror_fail_tidy_since && !CutscenePlaying() && !host_on) { mirror_return_at=0; MirrorReturn(scratch,player,now); }
+    else if(MsSince(now,mirror_return_at)>15000) {
+      mirror_return_at=0;
+      if(!host_on) mirror_from_set=mirror_brought=false;   // (its mission on again, a retry: the spot stays for that one's end)
+      char line[240]; std::snprintf(line,sizeof(line),"Mission over here: this player not put back (15 s: mission here %d, failure tidy owed %d, cutscene %d, %s's mission on %d; the spot is %s)",int(MissionActive()),int(mirror_fail_tidy_since!=0),int(CutscenePlaying()),MhThe(),int(host_on),mirror_from_set ? "kept for the mission's next end" : "dropped"); ProbeLog(line);
+    }
+  }
   if(host_cutscene.load() || CutscenePlaying()) return;
   PlayerPose p;
   { std::lock_guard lock(pose_mutex); p=MissionHost()<kSlots ? remote_in[MissionHost()].pose : PlayerPose{}; }   // the host's (2c: the mission host's)
@@ -13796,7 +16168,7 @@ void UpdateMissionFollow(GuestScratch& scratch,uint32_t player,uint64_t now) {
     static float last[3]{}; static bool have=false; static uint32_t last_time=0;
     const float jx=p.pos[0]-last[0], jz=p.pos[2]-last[2], jump=std::sqrt(jx*jx+jz*jz);
     const float secs=std::max(0.05f,float(p.time-last_time)/1000.0f);
-    if(active && have && p.sequence && jump>30.0f && jump/secs>100.0f && d>40.0f && p.vehicle<0) { pending=true; after_cutscene=false; ProbeLog("Host was moved by the mission: following"); }
+    if(active && have && p.sequence && jump>30.0f && jump/secs>100.0f && d>40.0f && p.vehicle<0) { pending=true; after_cutscene=false; ProbeLog(world_mode_shared ? "Mission host was moved by the mission: following" : "Host was moved by the mission: following"); }
     if(jump>0.01f || !have) { last[0]=p.pos[0]; last[1]=p.pos[1]; last[2]=p.pos[2]; last_time=p.time; }
     have=true;
   }
@@ -13818,8 +16190,8 @@ void UpdateMissionFollow(GuestScratch& scratch,uint32_t player,uint64_t now) {
   {
     static uint64_t client_overlap_since=0;
     bool client_overlap=false;
-    for(int s=1;s<kSlots && !client_overlap && !in_car;++s) {
-      if(s==me || me<=s || !Present(s)) continue;
+    for(int s=0;s<kSlots && !client_overlap && !in_car;++s) {   // (from 0: in shared mode slot 0 is a client of another player's mission too)
+      if(s==me || me<=s || s==MissionHost() || !Present(s)) continue;
       PlayerPose q;
       { std::lock_guard lock(pose_mutex); q=remote_in[s].pose; }
       const float qx=q.pos[0]-local_x.load(), qy=q.pos[1]-local_y.load(), qz=q.pos[2]-local_z.load();
@@ -13841,7 +16213,8 @@ void UpdateMissionFollow(GuestScratch& scratch,uint32_t player,uint64_t now) {
   // This player's spot by the host: 1.5 m (in a car 4 m) to the host's right
   // for the first client, left for the second, then further out for the
   // others (v1 put every client on the same spot), facing the same way.
-  const int k=(me>=1 && me<kSlots) ? me-1 : 0;
+  int k=0;   // (the players before this one, the mission host not counted: shared mode's slots 0 and 1 had the same spot)
+  for(int s=0;s<me && s<kSlots;++s) if(s!=MissionHost() && Present(s)) ++k;
   const float side=(k&1) ? -1.0f : 1.0f, rank=float(1+k/2);
   const float near_enough=std::max(6.0f,1.5f*rank+2.0f);
   float target[3]={p.pos[0]+p.rows[0]*1.5f*side*rank, p.pos[1]+0.1f, p.pos[2]+p.rows[2]*1.5f*side*rank};
@@ -13858,7 +16231,8 @@ void UpdateMissionFollow(GuestScratch& scratch,uint32_t player,uint64_t now) {
   // the host's mission markers now show where to go). After the host's
   // cutscene only past mission_cutscene_follow_m (the cutscene moves the host
   // with teleport("#PLAYER#"); a joiner standing by it was moved anyway).
-  const bool catch_up=mission_follow_m && d>float(mission_follow_m) && now>=next_catch_up;
+  const bool catch_up=(ride_catch_up && d>60.0f && now>=next_catch_up) || (mission_follow_m && d>float(mission_follow_m) && now>=next_catch_up);
+  ride_catch_up=false;
   if(!pending && !step_aside && !joining && !catch_up) return;
   const bool cutscene_only=pending && after_cutscene && !catch_up;
   pending=false; after_cutscene=false; next_catch_up=now+10000; overlap_since=0; join_move=false;
@@ -13878,7 +16252,8 @@ void UpdateMissionFollow(GuestScratch& scratch,uint32_t player,uint64_t now) {
   // After a long move this game still loads the new area: the host's people
   // made at once stood in a T-pose. Wait 4 s.
   if(ok && d>100.0f) actors_blocked_until=std::max<uint64_t>(actors_blocked_until,now+1000);
-  std::snprintf(line,sizeof(line),"Moved next to the host (%.1f m away%s): %s",d,d<0.6f?", standing inside each other":"",ok?"done":"refused");
+  if(ok && active && mirror_from_set) mirror_brought=true;   // (mission_return)
+  std::snprintf(line,sizeof(line),"Moved next to %s (%.1f m away%s): %s",active ? MhThe() : "the host",d,d<0.6f?", standing inside each other":"",ok?"done":"refused");
   ProbeLog(line);
 }
 
@@ -14181,9 +16556,32 @@ void CutsceneStartHook(WmlContext* c,uint8_t* b) {
 bool joiner_cutscene=false;   // game thread: the host's cutscene plays here
 uint64_t mission_end_applied_at=0; // game thread: when the host's mission end was replayed here
 WmlGuestFunction original_input=nullptr;
+// An activity's "completed" page (A goes on, B leaves) and a failed mission's "retry?" stop the mission host's world, and
+// everybody else's with it, until this player answers. With other players in the session it is left by itself after
+// 2 x explanation_seconds: B, held for a quarter of a second, nobody put into the next level unasked (hour of 2026-12-23).
+extern unsigned explanation_seconds;
+uint64_t page_press_until=0;   // game thread: a button held until then
+uint16_t page_button=0x2000;   // B, and A when B did nothing (an activity's "failed" page knows only A)
+uint32_t result_page_pause=0;  // game thread: the world was paused from here last (822A4E7C: the pages with a mission's or an activity's result)
+void BlockingPageTick(uint64_t now) {
+  static uint64_t since=0;
+  const uint32_t act=api->read_u32(0x82B23B2C);
+  const bool passed=act && Readable(act,48) && api->read_u32(act+8)==3 && api->read_u32(act+28)==2 && !api->read_u32(act+12) && api->read_u32(0x8281C958+60)==0x8219FAD8u;
+  if(int32_t(api->read_u32(0x8370DAE4))<=0) result_page_pause=0;
+  const bool failed=api->read_u32(0x82B31080)==5 || result_page_pause==0x822A4E7Cu;
+  if(!explanation_seconds || !connected.load() || !IsMissionHost() || int32_t(api->read_u32(0x8370DAE4))<=0 || !(passed || failed) || PauseMenuOpen()) { since=0; return; }
+  if(!since) { since=now; page_button=0x1000; return; }
+  if(now<since+uint64_t(explanation_seconds)*2000 || now<page_press_until+2000) return;
+  page_press_until=now+250; page_button=page_button==0x2000 && !passed && api->read_u32(0x82B31080)!=5 ? 0x1000 : 0x2000;   // (B first; A only on the page that knows nothing else: elsewhere it means "again" or "the next level")
+  static unsigned logged=0;
+  if(logged++<20) ProbeLog(passed ? "The activity's \"completed\" page stood for a while with others waiting: left by itself" : "The \"mission failed\" page stood for a while with others waiting: left by itself");
+}
 void InputHook(WmlContext* c,uint8_t* b) {
   const uint32_t user=uint32_t(api->get_r(c,3)), state=uint32_t(api->get_r(c,4));
   original_input(c,b);
+  if(user==0 && page_press_until && Readable(state,8)) {
+    if(MonoMs()<page_press_until) { api->write_u32(state,api->read_u32(state)+1); api->write_u16(state+4,uint16_t(api->read_u16(state+4)|page_button)); api->set_r(c,3,0); }
+  }
   if(joiner_cutscene && connected.load() && !IsMissionHost() && host_cutscene.load() && CutscenePlaying() && Readable(state,8)) {
     const uint16_t buttons=api->read_u16(state+4);
     if(buttons&0x9000) api->write_u16(state+4,uint16_t(buttons&~0x9000));
@@ -14194,6 +16592,8 @@ void InputHook(WmlContext* c,uint8_t* b) {
   if(user<4 && Readable(state,8)) {
     static bool back_was[4]{}, armed[4]{};
     const uint16_t buttons=api->read_u16(state+4);
+    // (round 2: when the game was last given the jump button, X 0x4000: Space on the keyboard; for JumpCause)
+    if((buttons&0x4000) && Readable(state,12)) { pad_jump_at=MonoMs(); pad_jump_stick=uint32_t(api->read_u16(state+8))<<16 | api->read_u16(state+10); }
     const bool back=(buttons&0x0020)!=0;
     if(back && !back_was[user]) {
       armed[user]=player_list && connected.load() && !api->read_u8(0x8370E9F6) && !PauseMenuOpen() && api->read_u32(0x839E0DF8)!=0x82FFB84Cu && MonoMs()-hud_live_at.load()<250;
@@ -14203,6 +16603,11 @@ void InputHook(WmlContext* c,uint8_t* b) {
     back_was[user]=back;
     if(armed[user]) api->write_u16(state+4,uint16_t(buttons&~0x0020));
     list_held=armed[0] || armed[1] || armed[2] || armed[3];
+    // (taunts: D-pad up 0x0001 / down 0x0002 pressed in the world; the game still sees them. PlayOwnTaunt)
+    static uint16_t pad_was[4]{};
+    const uint16_t pressed=uint16_t(buttons&~pad_was[user]&0x0003);
+    pad_was[user]=buttons;
+    if(pressed && taunts && connected.load() && !list_held.load() && !api->read_u8(0x8370E9F6) && !PauseMenuOpen() && api->read_u32(0x839E0DF8)!=0x82FFB84Cu && MonoMs()-hud_live_at.load()<250) { taunt_key=uint8_t(pressed&1 ? 1 : 2); taunt_at=MonoMs(); }
   }
 }
 
@@ -14263,9 +16668,28 @@ void UpdateSharedCutscene(GuestScratch& scratch,uint64_t now) {
   }
 }
 
+// The mission is over here (the host failed it, left or crashed) and its own
+// opening scene still plays: nothing ended that one (UpdateSharedCutscene ends
+// the host's), the player sat in it for good. Ended 4 s after the mission, with
+// or without a host (the mission's end and the scene's in one go froze).
+extern bool mirror_mission;
+void StuckSceneTick(GuestScratch& scratch,uint64_t now) {   // (every update, connected or not)
+  static uint64_t mirrored_at=0, since=0;
+  static bool its_scene=false;   // (a scene that ran as the mission ended here, not one of this player's own later on)
+  if(mirror_mission) { mirrored_at=now; its_scene=CutscenePlaying(); } else if(its_scene && !CutscenePlaying()) its_scene=false;
+  const bool stuck=its_scene && mirrored_at && MsSince(now,mirrored_at)<180000 && !mirror_mission && CutscenePlaying() && !api->read_u32(0x82B3106C) && !(connected.load() && host_cutscene.load());
+  if(!stuck) { since=0; return; }
+  if(!since) since=now;
+  if(MsSince(now,since)<4000 || !CutsceneEndNow(now)) return;
+  since=0;
+  PeopleQuota(scratch,false,now); quota_paused_until=now+20000;
+  scratch.Call(0x821F9700);
+  joiner_cutscene=false; own_cutscene_cut=false;
+  ProbeLog(connected.load() ? "A scene still played here 4 s after its mission was over: ended" : "A scene still played here 4 s after its mission was over (the host is gone): ended");
+}
 void QueueHud(const HudEvent& e) {
   std::lock_guard lock(hud_mutex);
-  if(hud_out.size()<64) hud_out.push_back(e);
+  if(hud_out.size()<512) hud_out.push_back(e); else { static bool told=false; if(!told) { told=true; ProbeLog("HUD messages: over 512 waiting, the newest dropped"); } }
   ++hud_sent;
 }
 bool HoldLocalHud() {
@@ -14305,10 +16729,26 @@ WmlGuestFunction original_objective=nullptr, original_help=nullptr, original_mis
 // Co-op messages (hosting, join code, joined, left, ended, errors) shown in
 // the game's own help box, like mission help: 822E52C8(r3 = out handle,
 // r4 = UTF-16 text, r5 = 8 words of settings; the game's defaults at
-// 0x82820C4C, 7 s on screen, +12 a handle picked as 822E54B0 does).
+// 0x82820C4C: +0 7 s on screen, +4 0 s before it shows, +8 priority 1, +12 the
+// list, which 822E52C8 sets itself, +28 its sound).
+// The box is a queue (822E6660): 60 entries of 556 bytes at 0x8301B1B8 (+0
+// next, +8 the text, +520 s before it shows, +524 s left, +540 list, +544
+// handle, +548 priority), one chain per list (heads at 0x83023408 + list * 28)
+// by priority, then in order of arrival. Story play's list draws its first
+// entry only (822E64D0), and only that one's time runs (822E6158). So a second
+// message never replaced the first: it waited behind it for the first one's
+// whole 7 s (server test 2: "joining" and "connected" handed over 28 ms apart,
+// "joining" still on screen 17 s later, "connected" never seen).
+// Now the newest message is the one on screen: the one before it is taken
+// down first, by its handle, with the game's own call for that (822E6838(r3 =
+// handle, r4 = 0: gone at once; 1 = faded out over the box's next 0.5 s), as
+// 822E1508 does for its prompts); a handle that is no longer in the table does
+// nothing there. Each message is given its own time (notice_seconds), and one
+// the box still shows 1.5 s past that is taken down here.
 std::mutex notice_mutex;
 std::deque<std::string> notices;
 thread_local bool showing_notice=false;
+float notice_seconds=5.0f;                  // mod.ini notice_seconds
 void Notify(const std::string& text) {
   if(text.empty()) return;
   std::lock_guard lock(notice_mutex);
@@ -14316,33 +16756,266 @@ void Notify(const std::string& text) {
   notices.push_back(text);
   while(notices.size()>4) notices.pop_front();
 }
-// Game thread, player in the world: one message at a time (each stays a few
-// seconds), never over a cutscene or a menu.
-void ShowNotices(GuestScratch& scratch) {
-  static uint64_t next=0;
-  const uint64_t now=GetTickCount64();
-  if(now<next || CutscenePlaying() || api->read_u32(0x839E0DF8)) return;
-  std::string line;
-  { std::lock_guard lock(notice_mutex); if(notices.empty()) return; line=notices.front(); notices.pop_front(); }
+// Server test 1: "Co-op: joining <address>..." came up after "joined" was in
+// the log, and before "couldn't join" although the refusal was there first.
+// So when a notice's outcome is known, the ones still waiting that start with
+// `prefix` go; one of them on screen now is taken down at the next update,
+// whether or not another message follows (ShowNotices).
+std::string notice_last;                    // (notice_mutex) the line on screen, empty once it is gone
+std::atomic<bool> notice_now{false};        // what the line on screen announced is over: it goes at once
+void DropNotices(const char* prefix) {
+  const size_t n=std::strlen(prefix);
+  unsigned dropped=0;
+  {
+    std::lock_guard lock(notice_mutex);
+    for(auto it=notices.begin();it!=notices.end();) { if(it->compare(0,n,prefix)==0) { it=notices.erase(it); ++dropped; } else ++it; }
+    if(!notice_last.empty() && notice_last.compare(0,n,prefix)==0) { notice_now=true; notice_last.clear(); }
+  }
+  if(dropped) ProbeLog((std::string("Message not shown (what it announced is over): ")+prefix+"...").c_str());
+}
+constexpr uint32_t kHelpEntries=0x8301B1B8, kHelpLists=0x83023408;
+constexpr uint64_t kNoticeMinMs=1000;       // a message on screen has this long before a newer one takes its place
+uint32_t notice_handle=0;                   // game thread: the game's handle of our message in its help box (0 = none)
+std::string notice_text;                    // game thread: its text
+uint64_t notice_up_ms=0;                    // game thread: how long the box has drawn it (first in its list, world and HUD on screen)
+uint64_t notice_given_ms=0;                 // game thread: the time it was given
+uint64_t notice_behind_ms=0;                // game thread: how long it has waited behind a text of the game's own
+bool notice_first=false;                    // game thread: it is the first of its list, and the log has said "shown"
+bool notice_seen=false;                     // game thread: it has been the first of its list (the box has played its sound)
+unsigned notice_moves=0;                    // game thread: times it was put in front of a prompt of the game's (at most 3 a message)
+// Our message's entry while the box still holds it, 0 once it is gone (its
+// time ran out, or the table was set up again by a load).
+uint32_t NoticeEntry() {
+  const uint32_t i=notice_handle&0x1FFF;
+  if(!notice_handle || i>=60) return 0;
+  const uint32_t e=kHelpEntries+i*556;
+  return api->read_u32(e+544)==notice_handle ? e : 0;
+}
+// The first entry of a list, the one drawn (0 = the list is empty).
+uint32_t HelpHead(uint32_t list) {
+  if(list>=5) return 0;
+  const uint32_t e=api->read_u32(kHelpLists+list*28);
+  return e>=kHelpEntries && e<kHelpEntries+60*556 ? e : 0;
+}
+// How many of the box's entries are in front of `entry` in its list (0 = it is the one drawn).
+unsigned NoticeAhead(uint32_t entry) {
+  const uint32_t head=HelpHead(api->read_u32(entry+540));
+  unsigned n=0;
+  for(uint32_t e=head;e && e!=entry && n<60;++n) {
+    if(e<kHelpEntries || e>=kHelpEntries+60*556) break;
+    e=api->read_u32(e);
+    if(e==head) break;
+  }
+  return n;
+}
+// Server test 3: hosting at a save point, "Co-op is online. Join code: ..."
+// was never drawn: "Press E to save." stayed in front of it for as long as the
+// player stood there. That prompt is the HUD's own (822E1508: each frame
+// 82169CE0 asks its "Press %s to ..." sources, 13 slots: the trigger's, the
+// car door's, the pick-up's; while one answers, the text is set again through
+// one kept handle with priority 4 and FLT_MAX for its time, and taken down
+// with 822E6838 when none does). 822E6660 sorts a higher priority in front, so the
+// prompt sits before every timed text (the game's defaults: priority 1; "Press
+// %s to answer cell" 2, the party's 3, some activity lines 4) and its time
+// never runs out: the game's own help waits behind it too.
+// A text with no end is such a prompt (the confessional's is the other one,
+// priority 0): it asks nothing of the player and comes back by itself. With
+// one of them first in the list, our message goes in with one more than its
+// priority, so in front of it, for our message's time; the prompt stays in the
+// list behind it (the game keeps setting it) and is drawn again afterwards.
+// A text of the game's with a time (mission help, a tutorial line, the phone's
+// "answer") is never passed: ours waits behind it, at the game's priority 1 as
+// before, and the log says so.
+bool HelpEndless(uint32_t e) { return e && api->read_f32(e+524)>3.0e38f; }
+std::string HelpText(uint32_t e) {
+  uint16_t w[48];
+  const unsigned n=e ? ReadWide(e+8,w,48) : 0;
+  std::string t;
+  for(unsigned i=0;i<n;++i) t+=w[i]>=32 && w[i]<127 ? char(w[i]) : '?';
+  return t;
+}
+// The list 822E52C8 puts a message in (its own choice, redone here).
+uint32_t HelpListNow() { return api->read_u8(0x8370E9F6) ? api->read_u32(0x8370F1F4) : api->read_u32(0x82820C4C+12); }
+void NoticeDown(GuestScratch& scratch) {
+  scratch.ctx.r3.u64=notice_handle; scratch.ctx.r4.u64=0;
+  scratch.Call(0x822E6838);
+  notice_handle=0;
+}
+// Hands `line` to the box for `seconds`: in front of `prompt` (an endless
+// text of the game's, first in the list) when given, else at the game's own
+// priority. Returns our entry, 0 when the box took none.
+uint32_t NoticePut(GuestScratch& scratch,const std::string& line,float seconds,uint32_t prompt,bool sound) {
   const uint32_t text=scratch.data()+2048, params=scratch.data()+3200, out=scratch.data()+3300;
   const size_t n=std::min<size_t>(line.size(),299);
   for(size_t i=0;i<n;++i) api->write_u16(text+uint32_t(i)*2,uint16_t(uint8_t(line[i])));
   api->write_u16(text+uint32_t(n)*2,0);
   for(unsigned i=0;i<8;++i) api->write_u32(params+i*4,api->read_u32(0x82820C4C+i*4));
-  api->write_u32(params+12,api->read_u8(0x8370EAF6) ? api->read_u32(0x8370F1F4) : api->read_u32(0x82820C4C+12));
+  api->write_f32(params,seconds);
+  if(prompt) api->write_u32(params+8,api->read_u32(prompt+548)+1);
+  if(!sound) api->write_u8(params+28,0);
   api->write_u32(out,0);
   showing_notice=true; ++applying_remote;
   scratch.ctx.r3.u64=out; scratch.ctx.r4.u64=text; scratch.ctx.r5.u64=params;
   scratch.Call(0x822E52C8);
   --applying_remote; showing_notice=false;
-  ProbeLog(("Message shown: "+line).c_str());
-  next=now+3500;
+  notice_handle=api->read_u32(out);
+  const uint32_t entry=NoticeEntry();
+  if(!entry) {   // (822E6660 gives no handle when all 60 entries are in use)
+    notice_handle=0;
+    ProbeLog(("Message not shown (the game's help box took none: no free entry): "+line).c_str());
+    std::lock_guard lock(notice_mutex);
+    if(notice_last==line) notice_last.clear();
+  }
+  return entry;
 }
+// Game thread, player in the world: one message at a time, the newest (one on
+// screen has kNoticeMinMs first, unless what it announced is over), never over
+// a cutscene or a menu. "Message shown" is logged only for a message that is
+// the first of its list, the one the box draws.
+void ShowNotices(GuestScratch& scratch) {
+  static uint64_t last=0;
+  const uint64_t now=GetTickCount64();
+  const uint64_t step=std::min<uint64_t>(now-last,250);
+  last=now;
+  if(CutscenePlaying() || api->read_u32(0x839E0DF8)) return;
+  char l[360];
+  uint32_t entry=NoticeEntry();
+  if(notice_handle && !entry) {   // the box's own clock took it off
+    // (Well before its time: the game cleared its help box, as a mission's end does.)
+    if(!notice_seen) std::snprintf(l,sizeof(l),"Message taken off by the game before it was drawn (%llu ms behind the game's own text): ",static_cast<unsigned long long>(notice_behind_ms));
+    else std::snprintf(l,sizeof(l),notice_up_ms+500<notice_given_ms ? "Message taken off by the game after %llu ms on screen (given %.1f s): " : "Message off screen by itself after %llu ms on screen (given %.1f s): ",
+                       static_cast<unsigned long long>(notice_up_ms),double(notice_given_ms)/1000.0);
+    ProbeLog((l+notice_text).c_str());
+    notice_handle=0;
+    std::lock_guard lock(notice_mutex);
+    if(notice_last==notice_text) notice_last.clear();
+  }
+  unsigned ahead=entry ? NoticeAhead(entry) : 0;
+  if(entry && ahead) {
+    notice_behind_ms+=step;
+    const uint32_t head=HelpHead(api->read_u32(entry+540));
+    if(HelpEndless(head) && notice_moves<3) {
+      // A prompt with no end is first (it came after our message, or the timed text ours waited behind is over): ours goes in front of it for the rest of its time.
+      const float rest=std::max(notice_given_ms>notice_up_ms ? float(notice_given_ms-notice_up_ms)/1000.0f : 0.0f,1.0f);
+      const std::string prompt=HelpText(head);
+      NoticeDown(scratch);
+      ++notice_moves;
+      entry=NoticePut(scratch,notice_text,rest,head,!notice_seen);
+      ahead=entry ? NoticeAhead(entry) : 0;
+      if(entry && !ahead) {
+        if(notice_seen) {
+          std::snprintf(l,sizeof(l),"Message moved back in front of the game's prompt \"%s\" (%.1f s left of its time): ",prompt.c_str(),rest);
+          ProbeLog((l+notice_text).c_str());
+        } else {
+          std::snprintf(l,sizeof(l)," (moved in front of the game's prompt \"%s\", which has no end, after %llu ms behind the game's own text; for %.1f s)",prompt.c_str(),static_cast<unsigned long long>(notice_behind_ms),rest);
+          ProbeLog(("Message shown: "+notice_text+l).c_str());
+        }
+        notice_first=notice_seen=true;
+      }
+    }
+  }
+  // Its place changed without us (the game's text in front of it is over, or
+  // a timed one came in front): said once it has held 250 ms (a text the game
+  // sets again every frame with no time to speak of may swap places with ours
+  // inside a frame).
+  static uint64_t turned_ms=0;
+  if(entry && (ahead==0)!=notice_first) turned_ms+=step; else turned_ms=0;
+  if(entry && turned_ms>=250) {
+    if(!ahead) notice_up_ms+=turned_ms;   // (drawn since its place changed)
+    turned_ms=0;
+    if(!ahead) {
+      std::snprintf(l,sizeof(l)," (its turn came after %llu ms behind the game's own text; %.1f s left of its time)",static_cast<unsigned long long>(notice_behind_ms),api->read_f32(entry+524));
+      ProbeLog((std::string(notice_seen ? "Message shown again: " : "Message shown: ")+notice_text+l).c_str());
+      notice_first=notice_seen=true;
+    } else {
+      std::snprintf(l,sizeof(l),"Message behind the game's own text \"%s\" after %llu ms on screen: ",HelpText(HelpHead(api->read_u32(entry+540))).c_str(),static_cast<unsigned long long>(notice_up_ms));
+      ProbeLog((l+notice_text).c_str());
+      notice_first=false;
+    }
+  }
+  const bool drawn=entry && !ahead && notice_first && api->read_u8(0x827AEDF2) && !PauseMenuOpen();   // (0x827AEDF2: the HUD is on, as the list's own test 822E4EA0 reads it)
+  if(drawn) notice_up_ms+=step;
+  bool over=false;
+  std::string line;
+  std::vector<std::string> skipped;
+  {
+    std::lock_guard lock(notice_mutex);
+    over=notice_now.exchange(false);
+    if(!notices.empty() && (!drawn || over || notice_up_ms>=kNoticeMinMs)) {
+      line=notices.back(); notices.pop_back();
+      skipped.assign(notices.begin(),notices.end()); notices.clear();
+      notice_last=line;
+    }
+  }
+  const float left=entry ? api->read_f32(entry+524) : 0.0f;
+  if(line.empty()) {
+    if(entry && over) {
+      std::snprintf(l,sizeof(l),"Message taken down (what it announced is over) after %llu ms on screen: ",static_cast<unsigned long long>(notice_up_ms));
+      ProbeLog((l+notice_text).c_str());
+      NoticeDown(scratch);
+    } else if(entry && notice_up_ms>notice_given_ms+1500) {
+      std::snprintf(l,sizeof(l),"Message taken down after %llu ms on screen, given %.1f s (the game's help box had not taken it off: %.1f s left on its clock): ",
+                    static_cast<unsigned long long>(notice_up_ms),double(notice_given_ms)/1000.0,left);
+      ProbeLog((l+notice_text).c_str());
+      NoticeDown(scratch);
+      std::lock_guard lock(notice_mutex);
+      if(notice_last==notice_text) notice_last.clear();
+    }
+    return;
+  }
+  for(const std::string& s : skipped) ProbeLog(("Message not shown (a newer one came first): "+s).c_str());
+  const bool quiet=entry && notice_seen && notice_up_ms<kNoticeMinMs;   // (the one it replaces has just played the box's sound)
+  if(entry) {
+    if(!notice_seen) std::snprintf(l,sizeof(l),"Message replaced by a newer one before it was drawn (%llu ms behind the game's own text): ",static_cast<unsigned long long>(notice_behind_ms));
+    else std::snprintf(l,sizeof(l),"Message replaced by a newer one after %llu ms on screen%s (the game's help box had %.1f s left for it): ",
+                       static_cast<unsigned long long>(notice_up_ms),drawn ? "" : ", not drawn at the end",left);
+    ProbeLog((l+notice_text).c_str());
+    NoticeDown(scratch);
+  }
+  // Its time: notice_seconds, a long text 1 s more per 30 characters past 60.
+  const float seconds=std::min(notice_seconds+(line.size()>60 ? float(std::min<size_t>(line.size(),299)-60)/30.0f : 0.0f),20.0f);
+  const uint32_t head=HelpHead(HelpListNow()), prompt=HelpEndless(head) ? head : 0;
+  const std::string front=HelpText(head);
+  notice_text=line; notice_up_ms=0; notice_behind_ms=0; notice_given_ms=uint64_t(seconds*1000.0f);
+  notice_first=notice_seen=false; notice_moves=prompt ? 1 : 0;
+  entry=NoticePut(scratch,line,seconds,prompt,!quiet);
+  if(!entry) return;
+  if(!NoticeAhead(entry)) {
+    if(prompt) std::snprintf(l,sizeof(l)," (for %.1f s, in front of the game's prompt \"%s\", which has no end)",seconds,front.c_str());
+    else std::snprintf(l,sizeof(l)," (for %.1f s)",seconds);
+    ProbeLog(("Message shown: "+line+l).c_str());
+    notice_first=notice_seen=true;
+  } else {
+    const uint32_t first=HelpHead(api->read_u32(entry+540));
+    if(HelpEndless(first)) std::snprintf(l,sizeof(l)," (for %.1f s once its turn comes; first in the box: \"%s\", no end)",seconds,HelpText(first).c_str());
+    else std::snprintf(l,sizeof(l)," (for %.1f s once its turn comes; first in the box: \"%s\", %.1f s left)",seconds,HelpText(first).c_str(),first ? api->read_f32(first+524) : 0.0f);
+    ProbeLog(("Message queued behind the game's own text: "+line+l).c_str());
+  }
+}
+// A HUD message for one player: its kind with the slot + 1 in the next byte
+// (older builds don't know such a kind and do nothing with it).
+constexpr uint32_t kHudForShift=8;
+std::vector<HudEvent> mission_groups;    // mission host, game thread: its mission's groups turned on, not destroyed since
+HudEvent last_objective, last_mission_help; bool have_objective=false, have_help=false; uint64_t help_at=0;
+void MissionSyncFor(uint8_t slot) {      // (a player's game just started this mission: what it missed)
+  static uint64_t last[kSlots]{};
+  if(slot>=kSlots || MsSince(MonoMs(),last[slot])<2000) return;
+  last[slot]=MonoMs();
+  auto to=[&](HudEvent e) { e.kind|=uint32_t(slot+1)<<kHudForShift; QueueHud(e); };
+  for(const HudEvent& g:mission_groups) to(g);
+  if(have_objective) to(last_objective);
+  if(have_help && MsSince(MonoMs(),help_at)<120000) to(last_mission_help);
+  char line[140]; std::snprintf(line,sizeof(line),"Mission: slot %u started it only now: %zu groups and the current objective sent to it",unsigned(slot),mission_groups.size()); ProbeLog(line);
+}
+void MissionTriesReset();
+void MissionSyncReset() { mission_groups.clear(); have_objective=have_help=false; }
 void ObjectiveHook(WmlContext* c,uint8_t* b) {
+  if(!connected.load() && share_missions && MissionActive()) { last_objective=HudEvent{}; last_objective.kind=kHudObjective; const uint32_t text=uint32_t(api->get_r(c,3)); have_objective=text!=0; if(text) last_objective.length=ReadWide(text,last_objective.text,300); }   // (alone so far: for whoever joins)
   if(connected.load() && IsMissionHost() && share_missions) {
     HudEvent e; e.kind=kHudObjective;
     const uint32_t text=uint32_t(api->get_r(c,3));
     if(!text) e.a[0]=1; else e.length=ReadWide(text,e.text,300);
+    if(MissionActive()) { last_objective=e; have_objective=text!=0; }
     QueueHud(e);
   } else if(HoldLocalHud()) return;
   original_objective(c,b);
@@ -14369,9 +17042,213 @@ void HelpHook(WmlContext* c,uint8_t* b) {
       char line[200]; std::snprintf(line,sizeof(line),"Help here (from %08X, %.1f s): %s - %s",lr,duration,t.c_str(),timed?"sent to the joiner":"kept here");
       ProbeLog(line);
     }
-    if(timed) QueueHud(e);
+    // An activity asks for the same text again in every update while it waits (Escort: 30 a second): sent once per showing,
+    // or the next texts stand behind hundreds of it and the others still read the first one (test of 2026-12-23).
+    const bool again=have_help && e.length==last_mission_help.length && std::equal(e.text,e.text+std::min<uint32_t>(e.length,300),last_mission_help.text) && MsSince(MonoMs(),help_at)<uint64_t(duration*700.0f);
+    if(timed && !again) { last_mission_help=e; have_help=true; help_at=MonoMs(); QueueHud(e); }
   } else if(HoldLocalHud()) return;
   original_help(c,b);
+}
+// Three functions of the dressing write to a small buffer on their stack at a number taken from a clothing definition,
+// unchecked: 82312590 (16 bytes of bits, numbers 0-127 of definition +36), 8248A7A8 (54 bytes, the category +32) and
+// 8248A900 (256 bytes, the numbers of +60; and the category). Sound definitions never leave them; one already let go or
+// replaced would, and the game's stack check then stops the game (code F2: the Mac's, as Player 3 was dressed, 2026-12-23).
+// Looked at first here: with one out of range the call is left out and named in the log.
+WmlGuestFunction original_wear_bits=nullptr, original_piece_marks=nullptr, original_piece_parts=nullptr;
+unsigned wear_calls_refused=0;
+void WearRefused(const char* what,uint32_t who,uint32_t definition,uint32_t value) {
+  ++wear_calls_refused;
+  static unsigned logged=0;
+  if(logged++<30) { char line[200]; std::snprintf(line,sizeof(line),"Clothing: %s of %08X left out: definition %08X has %u there, out of its range (%u so far)",what,who,definition,value,wear_calls_refused); ProbeLog(line); }
+}
+void WearBitsHook(WmlContext* c,uint8_t* b) {
+  const uint32_t who=uint32_t(api->get_r(c,3)), slot=Readable(who,12) ? api->read_u32(who+8) : 99;
+  if(slot<12 && connected.load()) {
+    const uint32_t n=api->read_u32(0x83039440+slot*4);
+    if(n>54) { WearRefused("82312590",who,0,n); return; }
+    for(uint32_t i=0;i<n;++i) {
+      const uint32_t d=api->read_u32(0x83039440+48+slot*1080+i*20+8);
+      if(!Readable(d,52)) { WearRefused("82312590",who,d,0xFFFFFFFFu); return; }
+      const uint32_t count=api->read_u32(d+44), list=api->read_u32(d+36);
+      if(int32_t(count)<=0) continue;
+      if(count>256 || !Readable(list,count*4)) { WearRefused("82312590",who,d,count); return; }
+      for(uint32_t k=0;k<count;++k) if(const uint32_t id=api->read_u32(list+k*4); id>=128) { WearRefused("82312590",who,d,id); return; }
+    }
+  }
+  original_wear_bits(c,b);
+}
+bool PiecesInRange(const char* what,uint32_t who,bool parts) {
+  const uint32_t head=Readable(who,4) ? api->read_u32(who) : 0;
+  uint32_t at=head;
+  for(unsigned g=0;at && g<256;++g) {
+    if(!Readable(at,20)) { WearRefused(what,who,at,0xFFFFFFFFu); return false; }
+    const uint32_t d=api->read_u32(at);
+    if(!Readable(d,68)) { WearRefused(what,who,d,0xFFFFFFFEu); return false; }
+    if(const uint32_t category=api->read_u32(d+32); category>53) { WearRefused(what,who,d,category); return false; }
+    if(parts) {
+      const uint32_t count=api->read_u32(d+56), list=api->read_u32(d+60);
+      if(int32_t(count)>0) {
+        if(count>256 || !Readable(list,count*4)) { WearRefused(what,who,d,count); return false; }
+        for(uint32_t k=0;k<count;++k) if(const uint32_t id=api->read_u32(list+k*4); id>=256) { WearRefused(what,who,d,id); return false; }
+      }
+    }
+    at=api->read_u32(at+16);
+    if(at==head) break;
+  }
+  return true;
+}
+void PieceMarksHook(WmlContext* c,uint8_t* b) { if(!connected.load() || PiecesInRange("8248A7A8",uint32_t(api->get_r(c,3)),false)) original_piece_marks(c,b); }
+void PiecePartsHook(WmlContext* c,uint8_t* b) { if(!connected.load() || PiecesInRange("8248A900",uint32_t(api->get_r(c,3)),true)) original_piece_parts(c,b); }
+// 8253BA90 makes room for a car put somewhere: of two that stand in each other one is taken out of the world (823FECE8
+// (car, 0)) until there is room. At a deal of Drug Trafficking it took the van itself: its players sat in the air, and one
+// was put on the street as it drove on (2026-12-23). Never a car this player or another player's character sits in.
+WmlGuestFunction original_in_world=nullptr;
+unsigned cars_kept_in=0;
+void InWorldHook(WmlContext* c,uint8_t* b) {
+  const uint32_t o=uint32_t(api->get_r(c,3)), lr=uint32_t(api->get_lr(c));
+  // (And persons that stand where a car is put: another player's character went so in Insurance Fraud, a name with nobody
+  // under it for a minute and a half.)
+  if(connected.load() && lr>0x8253BA90u && lr<0x8253BC80u && !(uint32_t(api->get_r(c,4))&0xFF) && Readable(o,400) && api->read_u32(o+72)==1 &&
+     (o==api->read_u32(0x8309ABEC) || AvatarSlotOf(o)>=0)) {
+    ++cars_kept_in;
+    static unsigned logged=0;
+    if(logged++<20) { char line[140]; std::snprintf(line,sizeof(line),"A player's character (%08X) was to make room for a car: it stays in the world (%u so far)",api->read_u32(o+68),cars_kept_in); ProbeLog(line); }
+    return;
+  }
+  // (And 824B8340, as a part of the city is swapped or let go: everything in it is taken out, the van too. Players 2 and 3
+  // were put on the street so in the second round of Drug Trafficking, 2026-12-24.)
+  if(connected.load() && ((lr>0x8253BA90u && lr<0x8253BC80u) || (lr>0x824B8340u && lr<0x824B8720u)) && !(uint32_t(api->get_r(c,4))&0xFF) && Readable(o,400) && api->read_u32(o+72)==5) {
+    const uint32_t h=api->read_u32(o+68), player=api->read_u32(0x8309ABEC);
+    bool ours=(Readable(player,4252) && api->read_u32(player+2496)==h) || shared_ride_car==h;
+    for(uint32_t seat=0;seat<6 && !ours;++seat) { const uint32_t occ=api->read_u32(o+52316+seat*108); ours=occ && IsAvatarHandle(occ); }
+    if(ours) {
+      ++cars_kept_in;
+      static unsigned logged=0;
+      if(logged++<20) { char line[200]; std::snprintf(line,sizeof(line),"Car %08X with a player in it was to make room for another car or a swapped part of the city (from %08X): it stays in the world (%u so far)",h,lr,cars_kept_in); ProbeLog(line); }
+      return;
+    }
+  }
+  original_in_world(c,b);
+}
+// 82538B90(car, 0): a car taken out of the world. The van of Drug Trafficking went so for half a second at a deal, on the
+// mission host's own screen: its players sat in the air. Who asks is logged while somebody of ours sits in it.
+WmlGuestFunction original_car_in_world=nullptr;
+void CarInWorldHook(WmlContext* c,uint8_t* b) {
+  const uint32_t h=uint32_t(api->get_r(c,3));
+  // (824B8498, from 824B8990: a part of the city let go takes the cars standing in it out this way. A van full of players
+  // vanished so at a deal and its players stood in the street, one of them left behind for good, 2026-12-24.)
+  if(const uint32_t lr=uint32_t(api->get_lr(c)); connected.load() && !(uint32_t(api->get_r(c,4))&0xFF) && lr>0x824B8340u && lr<0x824B8990u) if(const uint32_t o=ResolveVehicle(h)) {
+    const uint32_t player=api->read_u32(0x8309ABEC);
+    bool ours=(Readable(player,4252) && api->read_u32(player+2496)==h) || shared_ride_car==h;
+    for(uint32_t seat=0;seat<6 && !ours;++seat) { const uint32_t occ=api->read_u32(o+52316+seat*108); ours=occ && IsAvatarHandle(occ); }
+    if(ours) {
+      ++cars_kept_in;
+      static unsigned logged=0;
+      if(logged++<20) { char line[180]; std::snprintf(line,sizeof(line),"Car %08X with a player in it was to go with a part of the city (from %08X): it stays in the world (%u so far)",h,lr,cars_kept_in); ProbeLog(line); }
+      return;
+    }
+  }
+  if(connected.load() && !(uint32_t(api->get_r(c,4))&0xFF) && h && log_diagnostics) if(const uint32_t player=api->read_u32(0x8309ABEC); Readable(player,4252) && api->read_u32(player+2496)==h) {
+    static unsigned logged=0;
+    if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"The car this player sits in (%08X) is taken out of the world, asked from %08X",h,api->get_lr(c)); ProbeLog(line); }
+  }
+  original_car_in_world(c,b);
+}
+// A sound's parts are a ring (its head at the sound +36, a part's next at +4), walked by five functions of the game's
+// sound code until the head comes round again, under the sound lock. Once a part had been thrown away and its memory used
+// again: the walk led through other things to address 0, which reads as 0 here, and went round there for good, while the
+// game itself waited for the lock (the host stood as WR02's first scene began, 2026-12-23). The ring is looked at first
+// (on whichever thread asks); a broken one is closed at its head: that sound is lost, the game goes on.
+std::atomic<unsigned> sound_rings_broken{0};
+void SoundRingCheck(uint32_t sound,uint32_t who) {
+  if(!connected.load() || !Readable(sound,48)) return;
+  const uint32_t head=sound+36;
+  uint32_t at=0;
+  auto whole=[&]() {
+    at=api->read_u32(head+4);
+    for(unsigned n=0;n<512;++n) {
+      if(at==head) return true;
+      if(at<0x1000 || !Readable(at,40)) return false;
+      at=api->read_u32(at+4);
+    }
+    return false;
+  };
+  // (Not under the sound lock here: another thread may be changing this ring. Only one that stays broken is cut off.)
+  for(unsigned n=0;n<4;++n) { if(whole()) return; std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+  api->write_u32(head,head); api->write_u32(head+4,head); ++sound_rings_broken;
+  static std::atomic<unsigned> logged{0};
+  if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"Sound: the parts of %08X led to %08X instead of round (asked from %08X): cut off (%u so far)",sound,at,who,sound_rings_broken.load()); ProbeLog(line); }
+}
+template<int N> struct SoundRing {
+  static inline WmlGuestFunction original=nullptr;
+  static void Hook(WmlContext* c,uint8_t* b) { SoundRingCheck(uint32_t(api->get_r(c,3)),api->get_lr(c)); original(c,b); }
+};
+// 8250F160(id, priority): the game waits here until a model is in, however long: it goes on as long as the model's group is
+// marked for another pass. As LC10's third scene began the mark came back in every pass with nothing loading and the actor
+// (people model A7) never given its free slot: the mission host stood for good (2026-12-23). The same steps here, but when
+// nothing has been loading for 5 s it is given up: the scene runs without that one.
+WmlGuestFunction original_wait_model=nullptr;
+unsigned model_waits_given_up=0;
+void WaitModelHook(WmlContext* c,uint8_t* b) {
+  const uint32_t id=uint32_t(api->get_r(c,3)), group=0x83E876B0+(id>>24)*204;
+  if(!connected.load() || (id>>24)>=16 || !Readable(group,204)) { original_wait_model(c,b); return; }
+  bool in=false, up=false;
+  {
+    GuestScratch scratch(c);
+    auto resident=[&]() { scratch.ctx.r3.u64=id; return scratch.Call(0x8250F3C8) && (scratch.ctx.r3.u32&0xFF)==1; };
+    scratch.Call(0x82189418); scratch.Call(0x8250F098);
+    in=resident();
+    uint64_t idle_since=MonoMs(); const uint64_t began=idle_since;
+    while(!in) {
+      const uint32_t slots=api->read_u32(group), list=api->read_u32(group+8);
+      bool loading=false, may=false;
+      for(uint32_t i=0;i<slots && i<64 && Readable(list+i*56,56);++i) {
+        const uint32_t state=api->read_u32(list+i*56+36);
+        loading=loading || state==2; may=may || state==2 || (api->read_u32(list+i*56+4)==id && state==1);
+      }
+      may=may || (api->read_u8(group+200)&0x80)!=0;
+      if(!may) break;
+      const uint64_t now=MonoMs();
+      if(loading || api->read_u32(0x83710088)) idle_since=now;
+      if(now-idle_since>5000 || now-began>60000) { up=true; break; }
+      if(!api->read_u32(0x83710088)) {
+        if(api->read_u32(0x83E87BA8)) {
+          scratch.ctx.r3.u64=0x83E87BA8; scratch.Call(0x8250BA90);
+          const uint32_t job=scratch.ctx.r3.u32;
+          api->write_u32(0x83710088,job); if(Readable(job,20)) api->write_u32(job+16,0xFFFFFFFFu);
+          scratch.Call(0x825124C0);
+        }
+      } else scratch.Call(0x825124C0);
+      scratch.Call(0x8250F098);
+      in=resident();
+    }
+  }
+  if(up) {
+    ++model_waits_given_up;
+    char line[180]; std::snprintf(line,sizeof(line),"A scene waited for model %08X with nothing loading for 5 s: goes on without it (asked from %08X, %u so far)",id,api->get_lr(c),model_waits_given_up); ProbeLog(line);
+  }
+  api->set_r(c,3,in ? 1 : 0);
+}
+// 82704600: the game's stack check failed (826FC510, at the end of 761 of its functions): it stops the game with code F2
+// and says nothing. The Mac's game went that way once, 90 s into Drug Trafficking (2026-12-23). Who it was goes in the log.
+WmlGuestFunction original_stack_stop=nullptr;
+void StackStopHook(WmlContext* c,uint8_t* b) {
+  static bool told=false;
+  if(!told) {
+    told=true;
+    std::string l; char t[160];
+    std::snprintf(t,sizeof(t),"STACK CHECK FAILED: r1 %08X, lr %08X, r3 %08X, wanted %08X; from",uint32_t(api->get_r(c,1)),uint32_t(api->get_lr(c)),uint32_t(api->get_r(c,3)),api->read_u32(0x827A84D0)); l=t;
+    uint32_t at=uint32_t(api->get_r(c,1));
+    for(unsigned i=0;i<24;++i) {
+      const uint32_t up=Readable(at,8) ? api->read_u32(at) : 0;
+      if(up<=at || up-at>0x20000 || !Readable(up-8,8)) break;
+      std::snprintf(t,sizeof(t)," %08X",api->read_u32(up-8)); l+=t; at=up;   // (mflr r12; stw r12,-8(r1): the return address of the frame above)
+    }
+    std::snprintf(t,sizeof(t),"; mod in %08X, last call %08X",mod_in_call.load(),mod_last_call.load()); l+=t;
+    ProbeLog(l.c_str());
+    for(uint32_t p=uint32_t(api->get_r(c,1)), i=0;i<4 && Readable(p,256);++i,p+=256) LogHex("Stack there",p,256);
+  }
+  original_stack_stop(c,b);
 }
 void MissionEndHook(WmlContext* c,uint8_t* b) {
   if(connected.load() && IsMissionHost() && share_missions) {
@@ -14387,7 +17264,11 @@ void MissionEndHook(WmlContext* c,uint8_t* b) {
       static unsigned logged=0;
       if(logged++<20) ProbeLog("Mission end message not forwarded: no mission (the host died)");
     }
-  } else if(HoldLocalHud()) { ProbeLog("This game's own mission end held back: the host's mission decides"); return; }
+  } else if(HoldLocalHud()) {
+    static uint64_t next_log=0;   // (an activity asks again in every update)
+    if(const uint64_t now=MonoMs(); now>=next_log) { next_log=now+5000; ProbeLog("This game's own mission end held back: the host's mission decides"); }
+    return;
+  }
   original_mission_end(c,b);
 }
 // Groups of mission characters (create_group / group_create_hidden /
@@ -14396,14 +17277,21 @@ void MissionEndHook(WmlContext* c,uint8_t* b) {
 // the characters then follow the host's (taken over) or stay hidden.
 WmlGuestFunction original_group_create=nullptr, original_group_destroy=nullptr;
 void GroupCreateHook(WmlContext* c,uint8_t* b) {
+  if(!connected.load() && share_missions && MissionActive()) {
+    HudEvent e; e.kind=kGroupCreate; e.a[0]=uint32_t(api->get_r(c,3)); e.a[1]=uint32_t(api->get_r(c,4));
+    if(mission_groups.size()<48 && std::none_of(mission_groups.begin(),mission_groups.end(),[&](const HudEvent& g){ return g.a[0]==e.a[0]; })) mission_groups.push_back(e);
+  }
   if(connected.load() && IsMissionHost() && share_missions) {
     HudEvent e; e.kind=kGroupCreate; e.a[0]=uint32_t(api->get_r(c,3)); e.a[1]=uint32_t(api->get_r(c,4)); QueueHud(e);
+    if(MissionActive() && mission_groups.size()<48 && std::none_of(mission_groups.begin(),mission_groups.end(),[&](const HudEvent& g){ return g.a[0]==e.a[0]; })) mission_groups.push_back(e);
   }
   original_group_create(c,b);
 }
 void GroupDestroyHook(WmlContext* c,uint8_t* b) {
+  if(!connected.load()) std::erase_if(mission_groups,[&](const HudEvent& g){ return g.a[0]==uint32_t(api->get_r(c,3)); });
   if(connected.load() && IsMissionHost() && share_missions) {
     HudEvent e; e.kind=kGroupDestroy; e.a[0]=uint32_t(api->get_r(c,3)); QueueHud(e);
+    std::erase_if(mission_groups,[&](const HudEvent& g){ return g.a[0]==e.a[0]; });
   }
   original_group_destroy(c,b);
 }
@@ -14476,7 +17364,7 @@ void ShareMissionIcons(GuestScratch& scratch,uint64_t now) {
     const MapIconRec& a=recs[i]; const MapIconRec& o=last[i];
     const float dx=a.pos[0]-o.pos[0], dy=a.pos[1]-o.pos[1], dz=a.pos[2]-o.pos[2];
     changed=a.id!=o.id || a.kind!=o.kind || a.icon!=o.icon || a.glow!=o.glow || a.radius!=o.radius ||
-            (dx*dx+dy*dy+dz*dz>4.0f && ((a.kind!=1 && a.kind!=9) || !WorldStreamsToEveryMember(a.handle)));
+            (dx*dx+dy*dy+dz*dz>((a.kind==1 || a.kind==9) ? 100.0f : 4.0f) && ((a.kind!=1 && a.kind!=9) || !WorldStreamsToEveryMember(a.handle)));   // (a person or car on the move, for a player too far off to have it: every 10 m, not 4 times a second)
   }
   was_active=active;
   if(!changed && now-last_sent<2000) return;
@@ -14521,7 +17409,33 @@ void TakeHostIcons(const HudEvent& e) {
 bool MissionHereIsHosts() {
   if(!world_mode_shared || mirror_mission) return true;
   const uint32_t slot=api->read_u32(0x82B3106C), hash=host_mission_hash.load();
-  return hash && Readable(slot,4) && api->read_u32(slot)==hash;
+  return Readable(slot,4) && ((hash && api->read_u32(slot)==hash) || (mirrored_hash && api->read_u32(slot)==mirrored_hash));   // (or the one it still mirrors, its holder already in the next)
+}
+// (server-1) A failure ended here without its text (below, and MissionLockTick's "mission host left") puts up no
+// "Mission failed - Retry?" screen (822A7400 returns when it has no text), so nothing ever answers it: the game's
+// mission state (0x82B31080; 4 = running) stays 5 = "failed, asking", which only that screen's answer leaves
+// (82211FC0: 6 = retry, 0 = exit). A mission started in state 5 (82212728 only sets the slot; state 0 picks it up)
+// never gets going: no title, no opening, and 82215360 returns at once (its test for 5 and 6), so it can't be
+// ended either: the mirror of a retried mission had no title and "couldn't be ended (10 tries)" when its host
+// left. So the screen's "exit" is answered here, 82211FC0(0): the game's own tidy-up (the mission's price back,
+// the player's saved state, the mission's kept objects let go, state 0). 82215360 only arms a timer (0x827E6980,
+// 4 s later for a dead player); the state machine (82214580) ends the mission when it runs out, so this waits
+// for state 5 with no mission slot.
+constexpr uint32_t kMissionState=0x82B31080, kMissionFailRecord=0x8370DB40, kMissionEndTimer=0x827E6980;
+bool MissionFailTidy(GuestScratch& scratch,const char* when) {
+  if(api->read_u32(kMissionState)!=5 || api->read_u32(0x82B3106C) || CutscenePlaying()) return false;
+  const uint32_t record=api->read_u32(kMissionFailRecord);
+  scratch.ctx.r3.u64=0;
+  const bool called=scratch.Call(0x82211FC0);
+  // (No record of the failed mission: 82211FC0 does nothing. Its steps by hand: 82211F18 (the missions' start
+  // triggers on again, a dead player's flags back), state 0.)
+  const bool by_hand=api->read_u32(kMissionState)==5;
+  if(by_hand) { scratch.Call(0x82211F18); api->write_u32(kMissionState,0); scratch.ctx.r3.u64=0; scratch.Call(0x82211880); }
+  mirror_fail_tidy_since=0;
+  char line[220]; std::snprintf(line,sizeof(line),"Mission failure tidied here (%s): the \"Mission failed\" screen wasn't shown, its exit answered for it (%s; failed mission's record %08X): mission state now %u",
+    when,!called ? "the call failed" : by_hand ? "state set by hand" : "the game's own",record,api->read_u32(kMissionState));
+  ProbeLog(line);
+  return true;
 }
 void ApplyHostHud(GuestScratch& scratch) {
   std::vector<HudEvent> in;
@@ -14529,6 +17443,7 @@ void ApplyHostHud(GuestScratch& scratch) {
   const uint32_t text=scratch.data()+2048, params=scratch.data()+3200, out=scratch.data()+3300;
   static uint64_t end_waiting_since=0;
   for(size_t index=0;index<in.size();++index) {
+    if(const uint32_t to=in[index].kind>>kHudForShift) { if(to!=uint32_t(my_slot.load())+1) continue; in[index].kind&=(1u<<kHudForShift)-1; }   // (for one player)
     const HudEvent& e=in[index];
     // (review_phase2c M1) Shared: a mission this game runs on its own takes
     // none of the mission host's objectives, help, groups or end.
@@ -14549,13 +17464,13 @@ void ApplyHostHud(GuestScratch& scratch) {
           PeopleQuota(scratch,false,MonoMs()); quota_paused_until=MonoMs()+20000;   // (2.3.1)
           scratch.Call(0x821F9700);
           joiner_cutscene=false;
-          ProbeLog("Host's mission ended during a cutscene here: cutscene ended first, the mission end follows");
+          ProbeLog(world_mode_shared ? "Mission host's mission ended during a cutscene here: cutscene ended first, the mission end follows" : "Host's mission ended during a cutscene here: cutscene ended first, the mission end follows");
         }
         std::lock_guard lock(hud_mutex);
         hud_in.insert(hud_in.begin(),in.begin()+index,in.end());
         return;
       }
-      ProbeLog("Cutscene here still playing after 5 s: the host's mission end applied anyway");
+      ProbeLog(world_mode_shared ? "Cutscene here still playing after 5 s: the mission host's mission end applied anyway" : "Cutscene here still playing after 5 s: the host's mission end applied anyway");
     }
     if(e.kind==kHudMissionEnd) end_waiting_since=0;
     const uint32_t n=std::min<uint32_t>(e.length,299);
@@ -14575,7 +17490,7 @@ void ApplyHostHud(GuestScratch& scratch) {
     } else if(e.kind==kGroupCreate && mirror_mission) {
       scratch.ctx.r3.u64=e.a[0]; scratch.ctx.r4.u64=e.a[1]; scratch.Call(0x824C43B0);
       static unsigned logged=0;
-      if(logged++<30) { char line[80]; std::snprintf(line,sizeof(line),"Host's mission group %08X turned on here too",e.a[0]); ProbeLog(line); }
+      if(logged++<30) { char line[80]; std::snprintf(line,sizeof(line),"%s's mission group %08X turned on here too",MhCap(),e.a[0]); ProbeLog(line); }
     } else if(e.kind==kGroupDestroy && mirror_mission) {
       scratch.ctx.r3.u64=e.a[0]; scratch.Call(0x824C4B58);
     } else if(e.kind==kHudMapIcons) {
@@ -14584,16 +17499,31 @@ void ApplyHostHud(GuestScratch& scratch) {
       // (Not "while mirroring": the host's mission has already ended by the
       // time this arrives, which ended the mirroring and dropped the ending,
       // so this game's copy never finished and showed no rewards.)
-      scratch.ctx.r3.u64=e.a[0]; scratch.ctx.r4.u64=e.length ? text : 0;
+      // A failure ends here without its reason text: with one the game puts up its own "Mission failed -
+      // Retry?" screen on this game too and waits for an answer there, while only the mission host's answer
+      // counts (seen: a mirroring game left on that screen for minutes). Without it the mission just ends, as
+      // when the mission host leaves (MissionLockTick); the mission host's retry starts it here again.
+      const uint32_t state_was=api->read_u32(kMissionState), slot_was=api->read_u32(0x82B3106C);
+      mirror_fail_activity_text=!e.a[0] && e.length && Readable(slot_was,48) && api->read_u32(slot_was+44)==1;
+      // (server-1) A mission here left in state 5 (see MissionFailTidy) can't be ended by 82215360: running again first.
+      if(!e.a[0] && state_was==5) api->write_u32(kMissionState,4);
+      scratch.ctx.r3.u64=e.a[0]; scratch.ctx.r4.u64=e.length && e.a[0] ? text : 0;
       scratch.Call(0x82215360);
+      if(!e.a[0]) {
+        Notify(!world_mode_shared ? std::string("Co-op: the mission failed. The host decides whether to try again.") :
+               MissionHost()<kSlots ? "Co-op: the mission failed. "+SlotName(MissionHost())+" (the mission host) decides whether to try again." : std::string("Co-op: the mission failed. The mission host decides whether to try again."));
+        mirror_failed_hash=host_mission_hash.load(); mirror_failed_at=MonoMs();
+        mirror_fail_tidy_since=mirror_failed_at;   // (the screen's "exit" answer follows once the end went through: MissionFailTidy)
+        if(mission_return) mirror_return_at=mirror_failed_at+1500;
+      } else { mirror_from_set=false; mirror_return_at=0; }   // (passed: everyone stays where the mission ended)
       mission_end_applied_at=GetTickCount64();
       if(e.a[0]) passed_mission_hash=host_mission_hash.load();   // (2.3.7)
-      ProbeLog(e.a[0]?"Host's mission passed: ended here too":"Host's mission failed: ended here too");
+      { char line[160]; std::snprintf(line,sizeof(line),"%s's mission %s: ended here too (mission state %u -> %u, end timer %08X)",MhCap(),e.a[0] ? "passed" : "failed",state_was,api->read_u32(kMissionState),api->read_u32(kMissionEndTimer)); ProbeLog(line); }
     } else if(e.kind==kHudMissionEnd) {
       // The host's mission never ran here (1.63): at least say how it went.
-      Notify(e.a[0] ? "Host's mission complete" : "Host's mission failed");
+      Notify(MhName()+(e.a[0] ? "'s mission complete" : "'s mission failed"));
       if(e.a[0]) passed_mission_hash=host_mission_hash.load();   // (2.3.7)
-      ProbeLog("Host's mission ended, but it wasn't running here: shown as a message");
+      { char line[120]; std::snprintf(line,sizeof(line),"%s's mission ended, but it wasn't running here: shown as a message",MhCap()); ProbeLog(line); }
     }
     --applying_remote;
     ++hud_applied;
@@ -14649,7 +17579,7 @@ void SweepOwnMissionIcons(GuestScratch& scratch,bool start) {
   if(start || (log_diagnostics && removed && logged++<20)) { char line[120]; std::snprintf(line,sizeof(line),"Mission icons: %u of this game's own mission markers removed %s (%u found)",removed,start ? "at the start" : "after its add",unsigned(own.size())); ProbeLog(line); }
 }
 void UpdateHostIcons(GuestScratch& scratch,uint64_t now) {
-  const bool want=share_missions && share_mission_icons && host_icons_at && now-host_icons_at<5000 && HostMissionActive(now);
+  const bool want=share_missions && share_mission_icons && host_icons_at && MsSince(now,host_icons_at)<5000 && HostMissionActive(now);
   static bool wanted=false;
   static uint32_t applied=0;
   static uint64_t next_check=0;
@@ -14720,6 +17650,17 @@ void UpdateHostIcons(GuestScratch& scratch,uint64_t now) {
 // hash, as the script's mission_start does), and hide this game's own mission
 // characters: the host's are shown as copies.
 bool drop_own_mission=true;  // mod.ini drop_own_mission
+// (server-2) A person a level file puts in the world by itself, a shop's clerk: a $Human of a .cts with no +Group
+// and a +StreamLoadDistance (the 49 of shops_sr_city.cts, 50 m). The level's load queues it (824BCAD0 ->
+// 8240CC08), the game makes it when the player comes that near and again once it is gone. It is no ambient
+// person and its model is a passer-by's, so the mirror took it for one of this game's own mission characters:
+// hidden for the mission, then "removed" once a second for the sweep's 8 s (the Row's liquor clerk,
+// PD_X_F_MiddleAge-01, 42 m from VK01's start), made again by the game each time. A mission's people all have a
+// group (made by group_create 824C43B0); a cutscene's actors have none either, but no stream distance (-1).
+// human+3628 = its script record (set by 8247A368, 0 again once let go: 8247A4D8); record+84 = the human,
+// +64 its group's hash, +80 its name's hash, +228 the stream distance.
+uint32_t ScriptRecord(uint32_t obj) { const uint32_t r=api->read_u32(obj+3628); return r && Readable(r,312) && api->read_u32(r+84)==obj ? r : 0; }
+bool LevelPlacedPerson(uint32_t obj) { const uint32_t r=ScriptRecord(obj); return r && !api->read_u32(r+64) && api->read_f32(r+228)>0.0f; }
 // Diagnostics: every character near this player that isn't a copy of the
 // host's (name, flags, distance, ambient or not) - who stands there that the
 // host doesn't have.
@@ -14740,21 +17681,197 @@ void LogNearbyOwn(const char* when,uint32_t player) {
     if(WorldPersonId(api->read_u32(cur+68),false)) { ++copies; continue; }
     if(n++>=14) continue;
     char name[46]="?"; ModelName(cur,name,sizeof(name)); char t[120];
-    std::snprintf(t,sizeof(t)," %s [%08X %.0fm%s%s]",name,api->read_u32(cur+120),std::sqrt(dx*dx+dz*dz),
-                  std::find(listed.begin(),listed.end(),cur)!=listed.end()?" ped":"",ResolveVehicle(api->read_u32(cur+2496))?" car":"");
+    std::snprintf(t,sizeof(t)," %s [%08X %.0fm%s%s%s]",name,api->read_u32(cur+120),std::sqrt(dx*dx+dz*dz),
+                  std::find(listed.begin(),listed.end(),cur)!=listed.end()?" ped":"",ResolveVehicle(api->read_u32(cur+2496))?" car":"",
+                  LevelPlacedPerson(cur)?" placed":ScriptRecord(cur)?" script":"");   // (server-2: a level's own person / one with a script record)
     l+=t;
   }
   char t[64]; std::snprintf(t,sizeof(t),"; %u in all, %u copies of the host's",n,copies); l+=t;
   ProbeLog(l.c_str()); ++lines;
 }
+uint64_t mission_sync_due=0;             // game thread (joiner): the mission host's mission started here: what this game missed is asked for then
+// Indoors a mission's people exist in the mission host's game but aren't in
+// its world (+120 0x04000000 clear) until its own player is near: each game
+// loads such a part (lc04's sr_chunk18_plastics) round its own player alone. A
+// joiner who went ahead stood among enemies nobody could see: its own copies,
+// awake there, are hidden for the mission host's, and those weren't streamed.
+// So the mission host names the ones asleep, a joiner shows its own copies of
+// them meanwhile, and one that dies there is dead in the mission host's game:
+// its on_death (human +3336) is started and the person removed, the way the
+// game does it for someone who fell out of the world (82443808).
+std::unordered_map<uint32_t,uint64_t> asleep_there;   // joiner: script name -> when the mission host last named it
+std::unordered_map<uint32_t,uint32_t> own_shown;      // joiner: script name -> this game's own copy, shown for it
+std::unordered_set<uint32_t> asleep_told;             // joiner: deaths told
+bool AsleepThere(uint32_t name,uint64_t now) { const auto it=asleep_there.find(name); return it!=asleep_there.end() && MsSince(now,it->second)<3000; }
+void MissionSleepersReset() { asleep_there.clear(); own_shown.clear(); asleep_told.clear(); }
+uint32_t ScriptHumanByHash(uint32_t name) {
+  const uint32_t head=api->read_u32(0x8370F8DC);
+  uint32_t r=head;
+  for(unsigned g=0;r && g<2048 && Readable(r,152);++g) {
+    if(api->read_u32(r+80)==name) { const uint32_t o=api->read_u32(r+84); return o && Readable(o,4252) && api->read_u32(o+72)==1 && api->read_u32(o+3628)==r ? o : 0; }
+    r=api->read_u32(r+72);
+    if(r==head) break;
+  }
+  return 0;
+}
+// Every game places a level's own people (shop clerks) itself, at the same spots, and none is streamed: one killed by a
+// player lay dead in that player's game and went on standing in all the others' (test of 2026-12-23). A death is told by
+// name; the others' own one dies too, when it is there.
+std::unordered_map<uint32_t,uint32_t> level_people;   // name's hash -> its human's handle, seen alive here
+unsigned level_deaths_told=0, level_deaths_taken=0;
+void ShareLevelDeaths(uint64_t now) {
+  static uint64_t next=0;
+  if(now<next) return;
+  next=now+250;
+  const uint32_t head=api->read_u32(0x8370F8DC);
+  uint32_t r=head;
+  for(unsigned g=0;r && g<2048 && Readable(r,232);++g) {
+    const uint32_t o=api->read_u32(r+84);
+    if(o && Readable(o,4252) && api->read_u32(o+72)==1 && LevelPlacedPerson(o)) {
+      const uint32_t name=api->read_u32(r+80), h=api->read_u32(o+68);
+      if(!PersonDead(o)) { if(level_people.size()<512) level_people[name]=h; }
+      else if(const auto it=level_people.find(name); it!=level_people.end()) {
+        level_people.erase(it); ++level_deaths_told;
+        Event e{kEventLevelDeath,{name},0};
+        for(int i=0;i<3;++i) e.a[1+i]=api->read_u32(o+20+i*4);
+        QueueEvent(e);
+      }
+    }
+    r=api->read_u32(r+72);
+    if(r==head) break;
+  }
+}
+void KillCopy(GuestScratch& scratch,uint32_t obj);
+void TakeLevelDeath(GuestScratch& scratch,const Event& e) {
+  const uint32_t o=ScriptHumanByHash(e.a[0]);
+  if(!o || !LevelPlacedPerson(o) || PersonDead(o) || !(api->read_u32(o+216)&0x4000)) return;
+  float d2=0;
+  for(int i=0;i<3;++i) { float at; std::memcpy(&at,&e.a[1+i],4); const float d=api->read_f32(o+20+i*4)-at; d2+=d*d; }
+  if(!(d2<100.0f*100.0f)) return;
+  level_people.erase(e.a[0]); ++level_deaths_taken;   // (first: not told back)
+  KillCopy(scratch,o);
+  static unsigned logged=0;
+  if(logged++<20) { char line[140]; std::snprintf(line,sizeof(line),"A level's own person %08X died in slot %u's game: here too",e.a[0],unsigned(e.origin)); ProbeLog(line); }
+}
+std::unordered_map<uint32_t,uint64_t> asleep_sent;   // mission host: who was named as asleep to the others, when last
+void ShareMissionSleepers(uint64_t now) {   // (mission host, once a second)
+  static uint64_t next=0;
+  if(now<next || !mission_anyone || !MissionActive()) return;
+  next=now+1000;
+  std::vector<PlayerPose> others;
+  for(int s=0;s<kSlots;++s) if(PlayerPose q; s!=my_slot.load() && RemotePoseOf(s,q)) others.push_back(q);
+  if(others.empty()) return;
+  Event e{kEventMissionAsleep,{},0};
+  unsigned total=0;
+  const uint32_t head=api->read_u32(0x8370F8DC);
+  uint32_t r=head;
+  for(unsigned g=0;r && g<2048 && Readable(r,232);++g) {
+    const uint32_t o=api->read_u32(r+84);
+    if(o && api->read_u32(r+64) && Readable(o,4252) && api->read_u32(o+72)==1 && api->read_u32(o+3628)==r && api->read_f32(o+1912)>0.0f && !(api->read_u32(o+120)&0x0C000000u) && !ResolveVehicle(api->read_u32(o+2496))) {
+      bool close=false;
+      for(const PlayerPose& q:others) { const float dx=q.pos[0]-api->read_f32(o+20), dy=q.pos[1]-api->read_f32(o+24), dz=q.pos[2]-api->read_f32(o+28); close|=dx*dx+dy*dy+dz*dz<100.0f*100.0f; }
+      if(close) { if(asleep_sent.size()<512 || asleep_sent.count(api->read_u32(r+80))) asleep_sent[api->read_u32(r+80)]=now; e.a[1+e.a[0]++]=api->read_u32(r+80); ++total; if(e.a[0]==7) { QueueEvent(e); e=Event{kEventMissionAsleep,{},0}; } }
+    }
+    r=api->read_u32(r+72);
+    if(r==head) break;
+  }
+  if(e.a[0]) QueueEvent(e);
+  static unsigned last=0;
+  if(total!=last) { last=total; static unsigned logged=0; if(logged++<40) { char line[160]; std::snprintf(line,sizeof(line),"Mission people asleep here near another player (their part of the city isn't loaded here): %u, that player's game shows its own",total); ProbeLog(line); } }
+}
+void TakeMissionSleeper(GuestScratch& scratch,const Event& e,uint64_t now) {
+  if(!mission_anyone || !share_missions) return;
+  if(e.kind==kEventMissionAsleep) {
+    if(e.origin==MissionHost() && MirrorsMission()) for(unsigned i=0;i<e.a[0] && i<7;++i) if(e.a[1+i] && asleep_there.size()<256) asleep_there[e.a[1+i]]=now;
+    return;
+  }
+  if(!MissionActive() || e.a[1]!=MissionHashNow()) return;
+  const uint32_t o=ScriptHumanByHash(e.a[0]);
+  char line[180];
+  if(e.a[2]==1) {   // (dead in the mission: this game's own copy too, if it was shown)
+    if(e.origin!=MissionHost() || !MirrorsMission()) return;
+    const auto it=own_shown.find(e.a[0]);
+    if(it!=own_shown.end()) { asleep_told.insert(e.a[0]); if(o && api->read_f32(o+1912)>0.0f) { KillCopy(scratch,o); std::snprintf(line,sizeof(line),"Mission: %08X beaten by another player: this game's own copy dies too",e.a[0]); ProbeLog(line); } }
+    asleep_there.erase(e.a[0]);
+    return;
+  }
+  if(!IsMissionHost()) return;
+  // (Only somebody this game named to the others as asleep in the last two minutes, and nobody on the players' side.)
+  if(const auto it=asleep_sent.find(e.a[0]); it==asleep_sent.end() || MsSince(now,it->second)>120000 || (o && TeamOf(o)==0)) return;
+  if(!o || !(api->read_f32(o+1912)>0.0f)) { std::snprintf(line,sizeof(line),"Mission: %08X beaten in slot %u's game: already dead or gone here",e.a[0],unsigned(e.origin)); ProbeLog(line); return; }
+  if(api->read_u32(o+120)&0x04000000u) {   // (awake by now: hurt the usual way, its death runs its course)
+    KillCopy(scratch,o);
+    std::snprintf(line,sizeof(line),"Mission: %08X beaten in slot %u's game, awake here meanwhile: dies here",e.a[0],unsigned(e.origin)); ProbeLog(line);
+  } else {
+    const uint32_t handle=api->read_u32(o+3336), entry=handle==0xFFFFFFFFu ? 0 : 0x83131A70u+uint32_t(int32_t(handle)>>16)*20;
+    bool ran=false;
+    if(entry && Readable(entry,20)) {
+      scratch.ctx.r3.u64=api->read_u32(entry+12); scratch.ctx.r4.u64=0; scratch.ctx.r5.u64=0; scratch.ctx.r6.u64=0;
+      if(scratch.Call(0x824C0160) && scratch.ctx.r3.u32) {
+        const uint32_t thread=scratch.ctx.r3.u32;
+        scratch.ctx.r3.u64=o;
+        if(scratch.Call(0x824C0030)) { const uint32_t name=scratch.ctx.r3.u32; scratch.ctx.r3.u64=thread; scratch.ctx.r4.u64=name; ran=scratch.Call(0x824C5260); }
+      }
+    }
+    DestroyObject(scratch,api->read_u32(o+68));
+    std::snprintf(line,sizeof(line),"Mission: %08X beaten in slot %u's game while asleep here: removed, %s",e.a[0],unsigned(e.origin),ran ? "the mission's on_death runs" : entry ? "its on_death couldn't be started" : "no on_death set"); ProbeLog(line);
+  }
+  ++credit_n.kills;
+  QueueEvent(Event{kEventMissionDeath,{e.a[0],e.a[1],1},0});
+}
+void TellSleeperDeaths(uint64_t now) {   // (joiner, every update of the mirror)
+  for(auto it=own_shown.begin();it!=own_shown.end();) {
+    const uint32_t o=ResolveHuman(it->second);
+    if(!o) { it=own_shown.erase(it); continue; }
+    if(!(api->read_f32(o+1912)>0.0f) && TeamOf(o)==0) { ++it; continue; }   // (someone on the players' side: its copy fell to this game's own enemies, the real one is as it was)
+    if(!(api->read_f32(o+1912)>0.0f) && asleep_told.insert(it->first).second && MissionHost()<kSlots) {
+      QueueEventTo(Event{kEventMissionDeath,{it->first,MissionHashNow(),0},0},MissionHost());
+      char line[140]; std::snprintf(line,sizeof(line),"Mission: %08X, asleep in the mission host's game, died here: the mission host is told",it->first); ProbeLog(line);
+    }
+    ++it;
+  }
+  (void)now;
+}
 void UpdateMissionMirror(GuestScratch& scratch,uint32_t player,uint64_t now) {
   const uint32_t hash=host_mission_hash.load();
   const bool host_active=HostMissionActive(now) && hash;
+  // A mission the mission host failed isn't started here again while the host still shows it (its "Retry?"
+  // screen keeps it active there): the host's flag has to go and come back, or 30 s pass, first.
+  // (MsSince: the stamp is ApplyHostHud's, later in the same update than "now": the plain difference lifted this at once.)
+  if(mirror_failed_hash && (!host_active || hash!=mirror_failed_hash || MsSince(now,mirror_failed_at)>30000)) mirror_failed_hash=0;
+  // (server-1) The failure ended here without its screen: its exit answered once the end went through (MissionFailTidy).
+  if(mirror_fail_tidy_since && !MissionFailTidy(scratch,"after the mission's failure")) {
+    // The end went through (no slot, the timer idle) into another state than 5: an activity's (its failure asks
+    // nothing: state 0). One that had a reason text shows a screen on the mission host's game whose answer
+    // (82211F18) turns the missions' start triggers back on: given here, where the screen isn't shown.
+    if(!api->read_u32(0x82B3106C) && int32_t(api->read_u32(kMissionEndTimer))<0 && api->read_u32(kMissionState)!=5 && !CutscenePlaying()) {
+      if(mirror_fail_activity_text) scratch.Call(0x82211F18);
+      char line[160]; std::snprintf(line,sizeof(line),"Mission failure here: no \"failed\" state to tidy (mission state %u%s)",api->read_u32(kMissionState),mirror_fail_activity_text ? "; an activity's failure screen answered for it" : ""); ProbeLog(line);
+      mirror_fail_tidy_since=0;
+    } else if(MsSince(now,mirror_fail_tidy_since)>30000) {
+      char line[160]; std::snprintf(line,sizeof(line),"Mission failure not tidied here in 30 s: mission state %u, mission slot %08X, end timer %08X",api->read_u32(kMissionState),api->read_u32(0x82B3106C),api->read_u32(kMissionEndTimer)); ProbeLog(line);
+      mirror_fail_tidy_since=0;
+    }
+  }
   const bool mine=api->read_u32(0x82B3106C)!=0;
   static uint32_t tried=0;
   static uint64_t next_try=0;
   if(!host_active) tried=0;
-  if(host_active && !mine && tried!=hash && now>=next_try && !CutscenePlaying()) {
+  // (server-1) No start in the game's "failed, asking" state (5; 6 = its retry coming): the mission wouldn't run. One
+  // left from a failure ended without its screen (no prompt pausing this world) is tidied first; with this game's
+  // own "Mission failed" screen up the start waits for the player's answer.
+  bool asking=false;
+  if(host_active && !mine && !mirror_fail_tidy_since && (api->read_u32(kMissionState)==5 || api->read_u32(kMissionState)==6)) {
+    if(api->read_u32(kMissionState)==5 && int32_t(api->read_u32(0x8370DAE4))<=0 && !CutscenePlaying()) MissionFailTidy(scratch,"left from an earlier failure, before the start here");
+    else {
+      asking=true;
+      static uint32_t logged_hash=0;
+      if(logged_hash!=hash) { logged_hash=hash; char line[200]; std::snprintf(line,sizeof(line),"%s's mission %08X not started here yet: this game's own \"Mission failed\" screen waits for its answer (mission state %u)",MhCap(),hash,api->read_u32(kMissionState)); ProbeLog(line); }
+    }
+  }
+  static uint32_t last_failed=0; static uint64_t last_failed_at=0;   // (for the log: a start of the mission that failed here = the mission host's retry)
+  if(mirror_failed_hash) { last_failed=mirror_failed_hash; last_failed_at=now; }
+  if(host_active && !mine && tried!=hash && now>=next_try && !CutscenePlaying() && hash!=mirror_failed_hash && !mirror_fail_tidy_since && !asking) {
     tried=hash; next_try=now+2000;
     // What 82212728 checks before it starts anything: the mission's record
     // (0x82B313A8, 100 bytes each, +44 kind: 0 mission, 3 stronghold), its
@@ -14778,24 +17895,35 @@ void UpdateMissionMirror(GuestScratch& scratch,uint32_t player,uint64_t now) {
     --applying_remote;
     if(opened_by_us) api->write_u8(state+4,flags);
     const bool started=called && api->read_u32(0x82B3106C)!=0;
-    char line[200];
-    std::snprintf(line,sizeof(line),"Host's mission %08X: %s (kind %d, flags %02X%s, busy %u)",hash,
+    char line[280], again[48]="";
+    if(hash==last_failed && MsSince(now,last_failed_at)<600000) std::snprintf(again,sizeof(again),", again %llu s after its failure here",static_cast<unsigned long long>(MsSince(now,last_failed_at)/1000));
+    std::snprintf(line,sizeof(line),"%s's mission %08X: %s (kind %d, flags %02X%s, busy %u, mission state %u%s)",MhCap(),hash,
       started ? "started here too" : "didn't start here (trying again)",int(kind),flags,
-      opened_by_us ? ", opened for co-op" : "",api->read_u8(0x8370DB32));
+      opened_by_us ? ", opened for co-op" : "",api->read_u8(0x8370DB32),api->read_u32(kMissionState),
+      again);   // (a retry, or a new start of the same mission: the same thing here)
+    if(started) last_failed=0;
+    // (mission_return) The start only set the mission's slot: its cutscene and its script's teleport of this player
+    // come on later updates. A spot UpdateMissionFollow noted for this mission (this update or before a retry) stays.
+    if(started) MirrorNoteSpot(player,hash,true,"started here");
     static uint32_t logged_fail=0;
     if(started || logged_fail++<6) ProbeLog(line);
     if(started) logged_fail=0;
+    if(started) mission_sync_due=now+2500;
     if(!started) tried=0;
   }
+  if(mission_sync_due && (!mine || MsSince(now,mission_sync_due)>30000)) mission_sync_due=0;
+  if(mission_sync_due && now>=mission_sync_due && !CutscenePlaying() && mirror_mission && MissionHost()<kSlots) { mission_sync_due=0; QueueEventTo(Event{kEventMissionSync,{hash},0},MissionHost()); }
+  if(mirror_mission) TellSleeperDeaths(now); else if(!asleep_there.empty() || !own_shown.empty() || !asleep_told.empty()) MissionSleepersReset();
   const bool was=mirror_mission;
-  mirror_mission=mine && host_active;
+  mirror_mission=mine && host_active && (!world_mode_shared || MissionHashNow()==hash);   // (shared: an activity of this game's own isn't the mission host's mission)
+  if(mirror_mission) mirrored_hash=hash; else if(!mine) mirrored_hash=0;
   {
     static uint64_t watch_until=0, next_watch=0; static const char* watch_what="";
     if(was && !mirror_mission) { watch_until=now+24000; next_watch=now; watch_what="after the mission"; }
     if(!was && mirror_mission) { watch_until=now+12000; next_watch=now; watch_what="mission start"; }
     if(now<watch_until && now>=next_watch) { next_watch=now+3000; LogNearbyOwn(watch_what,player); }
   }
-  if(mirror_mission && !was) { mirror_since=now; ProbeLog("Running the host's mission here: its HUD and characters come from the host"); }
+  if(mirror_mission && !was) { mirror_since=now; char line[120]; std::snprintf(line,sizeof(line),"Running %s's mission here: its HUD and characters come from %s",MhThe(),MhThe()); ProbeLog(line); }
   // This game's own mission characters the mod hid (shown again for the
   // mission's cutscenes). When the host's mission is over here they are
   // removed: the last cutscene showed them and nothing hid them again (1.34:
@@ -14803,12 +17931,48 @@ void UpdateMissionMirror(GuestScratch& scratch,uint32_t player,uint64_t now) {
   static std::vector<uint32_t> own_mission_seen;
   if(!mirror_mission) {
     static uint64_t sweep_until=0, next_sweep=0;
-    if(was) sweep_until=now+8000;
+    // (server-1) One removal a second for the whole 8 s after a mirrored failure ("1 ... removed" 8 times): either
+    // one character the removal leaves standing, or a new one each second. A handle removed in an earlier pass of
+    // this sweep that is still there isn't tried again (named once); the removed ones are named in the log.
+    static std::vector<uint32_t> swept; static unsigned stuck_logged=0;
+    // (server-2) It was a new one each second: a shop's clerk, which the game makes again (LevelPlacedPerson: left
+    // alone now, named once). And for anything else that comes back: one of the same model on a spot where an
+    // earlier pass of this sweep removed one was made again by the game, and is left alone too.
+    struct Gone { float x,z; uint32_t model; };
+    static std::vector<Gone> gone; static std::vector<uint32_t> left;
+    if(was) { sweep_until=now+8000; swept.clear(); gone.clear(); left.clear(); }
     if((!own_mission_seen.empty() || now<sweep_until) && !CutscenePlaying() && now>=next_sweep) {
       next_sweep=now+1000;
-      unsigned removed=0;
+      unsigned removed=0; std::string names;
+      const size_t gone_before=gone.size();
+      const auto leave=[&](uint32_t h,uint32_t o,const char* name,const char* why) {   // (named once a sweep)
+        if(std::find(left.begin(),left.end(),h)!=left.end()) return;
+        if(left.size()<256) left.push_back(h);
+        if(stuck_logged<40) {
+          ++stuck_logged;
+          const uint32_t r=ScriptRecord(o);
+          const bool here=Readable(player,32);
+          const float dx=here ? api->read_f32(o+20)-api->read_f32(player+20) : 0.0f, dz=here ? api->read_f32(o+28)-api->read_f32(player+28) : 0.0f;
+          char line[340]; std::snprintf(line,sizeof(line),"Mission over here: %s [%08X] (flags %08X, %.0f m away, script name %08X, group %08X) left alone: %s",name,h,api->read_u32(o+120),std::sqrt(dx*dx+dz*dz),
+            r ? api->read_u32(r+80) : 0,r ? api->read_u32(r+64) : 0,why); ProbeLog(line);
+        }
+      };
+      const auto remove=[&](uint32_t h,uint32_t o) {
+        char name[46]="?"; ModelName(o,name,sizeof(name));
+        if(LevelPlacedPerson(o)) { leave(h,o,name,"a level's own person (a shop's clerk), not a mission character; the game makes it again when removed"); return; }
+        if(std::find(swept.begin(),swept.end(),h)!=swept.end()) { leave(h,o,name,"it still stands after its removal"); return; }
+        const uint32_t desc=api->read_u32(o+228); const uint32_t model=Readable(desc,612) ? api->read_u32(desc+608) : 0;
+        const float x=api->read_f32(o+20), z=api->read_f32(o+28);
+        for(size_t i=0;i<gone_before;++i) if(gone[i].model==model && std::abs(gone[i].x-x)<1.5f && std::abs(gone[i].z-z)<1.5f) {
+          leave(h,o,name,"one like it was removed on this spot in an earlier pass: the game makes it again"); return;
+        }
+        DestroyObject(scratch,h); ++removed;
+        if(swept.size()<256) swept.push_back(h);
+        if(gone.size()<256) gone.push_back(Gone{x,z,model});
+        if(removed<=6) { char t[80]; std::snprintf(t,sizeof(t)," %s [%08X]",name,h); names+=t; }
+      };
       for(uint32_t h:own_mission_seen) if(const uint32_t o=ResolveHuman(h))
-        if(!WorldPersonId(h,false) && o!=player && !ResolveVehicle(api->read_u32(o+2496))) { DestroyObject(scratch,h); ++removed; }
+        if(!WorldPersonId(h,false) && o!=player && !ResolveVehicle(api->read_u32(o+2496))) remove(h,o);
       own_mission_seen.clear();
       // Also everything else of this game's own that the mission left behind
       // (let-go characters, cutscene extras): not in the ambient list.
@@ -14819,9 +17983,9 @@ void UpdateMissionMirror(GuestScratch& scratch,uint32_t player,uint64_t now) {
         const uint32_t cur=api->read_u32(kObjectTable+12+index*16);
         if(!Readable(cur,4252) || api->read_u32(cur+72)!=1 || (api->read_u32(cur+68)&0xffff)!=index) continue;
         if(std::find(listed.begin(),listed.end(),cur)!=listed.end() || !OwnDisposable(cur,player)) continue;
-        DestroyObject(scratch,api->read_u32(cur+68)); ++removed;
+        remove(api->read_u32(cur+68),cur);
       }
-      if(removed) { char line[120]; std::snprintf(line,sizeof(line),"Mission over here: %u of this game's own mission characters removed",removed); ProbeLog(line); }
+      if(removed) { char line[400]; std::snprintf(line,sizeof(line),"Mission over here: %u of this game's own mission characters removed:%s%s",removed,names.c_str(),removed>6 ? " ..." : ""); ProbeLog(line); }
     }
     return;
   }
@@ -14860,6 +18024,18 @@ void UpdateMissionMirror(GuestScratch& scratch,uint32_t player,uint64_t now) {
     const uint32_t cur=api->read_u32(kObjectTable+12+index*16);
     if(!Readable(cur,4252) || api->read_u32(cur+72)!=1 || (api->read_u32(cur+68)&0xffff)!=index) continue;
     if(cur==player || AvatarSlotOf(cur)>=0) continue;
+    if(mission_anyone) if(const uint32_t rec=ScriptRecord(cur); rec && api->read_u32(rec+64)) {   // (asleep in the mission host's game: this game's own copy stands in)
+      const uint32_t name=api->read_u32(rec+80), own=api->read_u32(cur+68);
+      const bool dead=!(api->read_f32(cur+1912)>0.0f), shown=own_shown.count(name)!=0;
+      if((AsleepThere(name,now) || (shown && dead)) && (api->read_u32(cur+120)&0x04000000u) && !WorldPersonId(own,false)) {
+        const auto at=std::find(hidden_by_us.begin(),hidden_by_us.end(),own);
+        if(at!=hidden_by_us.end()) { SetCharacterHidden(scratch,cur,false); hidden_by_us.erase(at); }
+        if(!(api->read_u32(cur+120)&0x08000000u)) {
+          if(!shown) { own_shown[name]=own; static unsigned logged=0; if(logged++<30) { char mn[46]="?"; ModelName(cur,mn,sizeof(mn)); char line[160]; std::snprintf(line,sizeof(line),"Mission: %s (%08X) sleeps in the mission host's game: this game's own copy is shown",mn,name); ProbeLog(line); } }
+          continue;
+        }
+      } else if(shown) own_shown.erase(name);
+    }
     const uint32_t flags=api->read_u32(cur+120);
     // Any of this game's own cutscene actors still standing 2 s after the
     // cutscene, whatever its other flags (1.44 removed Troy, Dex and Johnny
@@ -14896,6 +18072,17 @@ void UpdateMissionMirror(GuestScratch& scratch,uint32_t player,uint64_t now) {
     if(std::find(listed.begin(),listed.end(),cur)!=listed.end()) continue;
     if(ResolveVehicle(api->read_u32(cur+2496))) continue;
     const uint32_t handle=api->read_u32(cur+68);
+    // (server-2) Not a shop's clerk: the level's own, in the mission host's game too (it was hidden for the whole
+    // mission and swept at its end). Said once for each.
+    if(LevelPlacedPerson(cur)) {
+      static std::vector<uint32_t> told;
+      if(told.size()<16 && std::find(told.begin(),told.end(),handle)==told.end()) {
+        told.push_back(handle);
+        char name[46]="?"; ModelName(cur,name,sizeof(name)); const uint32_t r=ScriptRecord(cur);
+        char line[200]; std::snprintf(line,sizeof(line),"Own mission characters: %s [%08X] (script name %08X, made within %.0f m) is a level's own person (a shop's clerk): not hidden",name,handle,api->read_u32(r+80),api->read_f32(r+228)); ProbeLog(line);
+      }
+      continue;
+    }
     // This game's own cutscene actors left standing (Johnny Gat, Dex, Julius,
     // gang members at the next mission's start, T-posing, not in the host's
     // game): their 0x08000000 comes from the cutscene and doesn't hide them,
@@ -14928,6 +18115,8 @@ void UpdateMissionMirror(GuestScratch& scratch,uint32_t player,uint64_t now) {
     for(uint32_t h:hidden_by_us) {
       const uint32_t o=ResolveHuman(h);
       if(!o || WorldPersonId(h,false)) continue;
+      // (mission_anyone) A person of the mission not in this game's world yet, or asleep in the mission host's: it may have to stand in for it.
+      if(mission_anyone) if(const uint32_t rec=ScriptRecord(o); rec && api->read_u32(rec+64) && (!(api->read_u32(o+120)&0x04000000u) || AsleepThere(api->read_u32(rec+80),now))) continue;
       auto at=hidden_at.find(h);
       if(at==hidden_at.end()) { hidden_at[h]=now; continue; }
       // Generic ones after 1 s; named ones (story characters) only after 5 s
@@ -14996,6 +18185,7 @@ void PauseHook(WmlContext* c,uint8_t* b) {
     if(logged++<20) { char line[140]; std::snprintf(line,sizeof(line),"Pause skipped (the world keeps running for the other player), from %08X, r3 %u%s",lr,r3,(lr==0x822A784Cu || r3==0) && audio_repair ? " (its sound pause owed)" : ""); ProbeLog(line); }
     return;
   }
+  result_page_pause=uint32_t(api->get_lr(c));
   original_pause(c,b);
 }
 // A game state anywhere on the state stack (822C04D0 tests the top; 82209B68
@@ -15341,7 +18531,262 @@ void MissionLockAsk(uint32_t hash,uint64_t now) {
   lock_pending_hash=hash; lock_pending_at=now; lock_pending_late=false; ++lock_n.asked;
   QueueEventTo(Event{kEventMissionLock,{kLockRequest,hash},0},SessionHost());
 }
+// (mod.ini mission_anyone) The script functions get_dist_char_to_char
+// 824CD4F8, get_dist_char_to_nav 824CD608 and get_dist_char_to_vehicle
+// 824CD6F0 know "#PLAYER#" as this game's own player (*0x8309ABEC) only: a
+// mission that waits until the player is near someone, or that brings people in
+// when the player comes, waited for the mission host alone. On the mission
+// host, in a mission, the answer is the nearest player's: asked again with each
+// other player's character as the player (PlayerSwap), the smallest kept. The
+// "too far away" tests then hold as long as one player is near.
+bool MirrorsMission() { return mirror_mission && connected.load() && share_missions && !IsMissionHost(); }
+uint32_t MissionHashNow() { const uint32_t m=api->read_u32(0x82B3106C); return m && Readable(m,4) ? api->read_u32(m) : 0; }
+bool LuaArgIsPlayer(uint32_t slot) {   // (a Lua 5.0 value: +0 its type, 4 a string: +4, its text at +16)
+  if(!Readable(slot,8) || api->read_u32(slot)!=4) return false;
+  const uint32_t text=api->read_u32(slot+4)+16;
+  static const char want[]="#PLAYER#";
+  if(!Readable(text,sizeof(want))) return false;
+  for(unsigned i=0;i<sizeof(want);++i) if(api->read_u8(text+i)!=uint8_t(want[i])) return false;
+  return true;
+}
+// A player whose character isn't here (made within 60 m, gone past 130 to 230 m)
+// counts from its own pose: a stand-in with its position is the player for the
+// question. A dead player brings no one nearer.
+// "Get away from" checks are the mission host's alone (all of the game's, found
+// by their target's name): with the nearest player's distance every other player
+// had to be far off as well.
+bool GetAwayTarget(uint32_t slot) {
+  if(!Readable(slot,8) || api->read_u32(slot)!=4) return false;
+  char name[48]{};
+  const uint32_t text=api->read_u32(slot+4)+16;
+  for(unsigned i=0;i+1<sizeof(name) && Readable(text+i,1);++i) { name[i]=char(api->read_u8(text+i)); if(!name[i]) break; }
+  const std::string_view n(name);
+  if(n=="vk02_chase_van" || n=="tss02_cop" || n=="tss02_cop2" || n=="wr03_lin_car") return true;
+  return (n.starts_with("vk05_") && n.ends_with("_driver")) || (n.starts_with("lc02_") && n.find("car")!=n.npos);
+}
+void NearestPlayerDistance(WmlContext* c,uint8_t* b,WmlGuestFunction original) {
+  const uint32_t L=uint32_t(api->get_r(c,3)), top=Readable(L,12) ? api->read_u32(L+8) : 0;
+  const bool ask=mission_anyone && top && connected.load() && share_missions && IsMissionHost() && MissionActive() && (LuaArgIsPlayer(top-8) || LuaArgIsPlayer(top-16)) && !GetAwayTarget(top-8) && !GetAwayTarget(top-16);
+  original(c,b);
+  if(!ask || api->read_u32(L+8)!=top+8 || api->read_u32(top)!=3) return;
+  const float own=api->read_f32(top+4);
+  float best=own;
+  int closest=-1;
+  const uint64_t result=api->get_r(c,3);
+  std::optional<GuestScratch> scratch;   // (made once, for the players without a character here)
+  for(int s=0;s<kSlots;++s) {
+    if(s==my_slot.load() || !Present(s)) continue;
+    PlayerPose q;
+    if(!RemotePoseOf(s,q) || (q.flags&kPoseDead)) continue;
+    auto one=[&](uint32_t player) {
+      api->write_u32(L+8,top); api->set_r(c,3,L);
+      const uint64_t r1=api->get_r(c,1);
+      if(scratch) api->set_r(c,1,r1-0x2000);   // (the stand-in lies between: the call's frames go below it)
+      { PlayerSwap swap(player); original(c,b); }
+      api->set_r(c,1,r1);
+      if(api->read_u32(L+8)==top+8 && api->read_u32(top)==3 && api->read_f32(top+4)<best) { best=api->read_f32(top+4); closest=s; }
+    };
+    if(const uint32_t o=AvatarObjOf(s); o && Readable(o,4252)) one(o);
+    else {
+      if(!scratch) scratch.emplace(c);
+      const uint32_t stand=scratch->data()+0x100;
+      std::memset(api->guest_pointer(stand),0,4252);
+      for(int i=0;i<3;++i) api->write_f32(stand+20+4*i,q.pos[i]);
+      api->write_f32(stand+1912,100.0f);
+      one(stand);
+    }
+  }
+  api->write_u32(top,3); api->write_f32(top+4,best); api->write_u32(L+8,top+8); api->set_r(c,3,result);
+  ++anyone_n.distances;
+  if(best<own) {
+    ++anyone_n.distances_nearer;
+    static unsigned logged=0; static uint64_t next=0;
+    if(const uint64_t now=MonoMs(); logged<30 && now>=next) { ++logged; next=now+2000; char line[160]; std::snprintf(line,sizeof(line),"Mission distance: slot %d is nearer (%.1f m, this game's player %.1f m%s)",closest,best,own,AvatarObjOf(closest) ? "" : "; by its pose, no character here"); ProbeLog(line); }
+  }
+}
+WmlGuestFunction original_dist_char=nullptr, original_dist_nav=nullptr, original_dist_vehicle=nullptr;
+void DistCharHook(WmlContext* c,uint8_t* b) { NearestPlayerDistance(c,b,original_dist_char); }
+void DistNavHook(WmlContext* c,uint8_t* b) { NearestPlayerDistance(c,b,original_dist_nav); }
+void DistVehicleHook(WmlContext* c,uint8_t* b) { NearestPlayerDistance(c,b,original_dist_vehicle); }
+// party_add 824D7C70 puts a mission's person into this game's own player's
+// party (*0x8309ABEC, its followers at +2096): someone another player went to
+// fetch ran off to the mission host. The player nearest to that person leads
+// instead (its character here within 20 m). The person: the first name in the
+// call's table (Lua 5.0: +12 its array of values), found among the script
+// records (head 0x8370F8DC, next +72, name +88, the human +84). party_dismiss
+// 824D8248 only lets go of this player's own followers (their leader at +4128),
+// so it is run for each other player's character too (its arguments still lie
+// on the script's stack: the top put back).
+uint32_t ScriptHumanByName(const char* name) {
+  const uint32_t head=api->read_u32(0x8370F8DC);
+  uint32_t r=head;
+  for(unsigned g=0;r && g<2048 && Readable(r,152);++g) {
+    bool same=true;
+    for(unsigned i=0;same;++i) { const char ch=char(api->read_u8(r+88+i)); same=ch==name[i]; if(!name[i]) break; if(i>=62) same=false; }
+    if(same) { const uint32_t o=api->read_u32(r+84); return o && Readable(o,4252) && api->read_u32(o+72)==1 && api->read_u32(o+3628)==r ? o : 0; }
+    r=api->read_u32(r+72);
+    if(r==head) break;
+  }
+  return 0;
+}
+int NearestPlayerTo(uint32_t human,float within,float* own_distance=nullptr) {   // (slot of a character here nearer than this game's player, or -1)
+  auto metres=[&](uint32_t o) { float d=0; for(int i=0;i<3;++i) { const float x=api->read_f32(o+20+4*i)-api->read_f32(human+20+4*i); d+=x*x; } return std::sqrt(d); };
+  const uint32_t player=api->read_u32(0x8309ABEC);
+  float best=Readable(player,4252) ? metres(player) : 1e9f; int slot=-1;
+  if(own_distance) *own_distance=best;
+  for(int s=0;s<kSlots;++s) if(const uint32_t o=Present(s) ? AvatarObjOf(s) : 0; o && Readable(o,4252) && api->read_f32(o+1912)>0.0f)
+    if(const float d=metres(o); d<best && d<within) { best=d; slot=s; }
+  return slot;
+}
+WmlGuestFunction original_party_add=nullptr, original_party_dismiss=nullptr;
+void PartyAddHook(WmlContext* c,uint8_t* b) {
+  const uint32_t L=uint32_t(api->get_r(c,3)), top=Readable(L,12) ? api->read_u32(L+8) : 0;
+  uint32_t leader=0; int slot=-1; char name[64]{};
+  if(mission_anyone && top && connected.load() && share_missions && IsMissionHost() && MissionActive() && Readable(top-8,8) && api->read_u32(top-8)==5) {
+    const uint32_t table=api->read_u32(top-4), array=Readable(table,32) && api->read_u32(table+28) ? api->read_u32(table+12) : 0;
+    if(Readable(array,8) && api->read_u32(array)==4) {
+      const uint32_t text=api->read_u32(array+4)+16;
+      for(unsigned i=0;i+1<sizeof(name) && Readable(text+i,1);++i) { name[i]=char(api->read_u8(text+i)); if(!name[i]) break; }
+      if(const uint32_t human=name[0] ? ScriptHumanByName(name) : 0) { slot=NearestPlayerTo(human,20.0f); if(slot>=0) leader=AvatarObjOf(slot); }
+    }
+  }
+  if(!leader) { original_party_add(c,b); return; }
+  const uint32_t before=api->read_u32(leader+2096);
+  { PlayerSwap swap(leader); original_party_add(c,b); }
+  const uint32_t member=ScriptHumanByName(name);
+  const bool joined=api->read_u32(leader+2096)>before || (member && api->read_u32(member+4128)==api->read_u32(leader+68));   // (or in that party already)
+  char line[200]; std::snprintf(line,sizeof(line),"Mission: %s joins %s's party here, not this player's (they are the nearest)%s",name,SlotName(slot).c_str(),joined ? "" : ": refused there, this player's instead"); ProbeLog(line);
+  if(joined) return;
+  api->write_u32(L+8,top); api->set_r(c,3,L);
+  original_party_add(c,b);
+}
+// A player's character goes (it left, drove far off, is made again): the
+// mission's people that followed it follow this game's player from here on
+// (82483828 adds one, 82449030 takes one off; followers at +2100, 20 bytes
+// each). Left behind they stood still for good, their leader a dead handle.
+// The game drops a follower 40 m or more from its leader after 15 s and tells
+// the script (82449168, on_dismiss: "you abandoned ..." fails 15 missions), so
+// one farther off than 30 m is put beside this player first. And not by
+// IsMissionHost: the last other player gone, the session is already over here.
+void HandFollowersOn(GuestScratch& scratch,uint32_t leader) {
+  if(!mission_anyone || !share_missions || !MissionActive() || mirror_mission || mirrored_hash || !Readable(leader,4252)) return;
+  const uint32_t player=api->read_u32(0x8309ABEC);
+  if(!Readable(player,4252) || player==leader) return;
+  std::vector<uint32_t> people;
+  for(uint32_t i=0, n=std::min<uint32_t>(api->read_u32(leader+2096),12);i<n;++i) if(const uint32_t o=ResolveHuman(api->read_u32(leader+2100+20*i))) if(api->read_u32(o+3628)) people.push_back(o);
+  for(uint32_t o:people) {
+    if(!(api->read_f32(o+1912)>0.0f)) continue;
+    float d=0; for(int i=0;i<3;++i) { const float x=api->read_f32(o+20+4*i)-api->read_f32(player+20+4*i); d+=x*x; }
+    d=std::sqrt(d);
+    scratch.ctx.r3.u64=leader; scratch.ctx.r4.u64=o; scratch.Call(0x82449030);
+    bool moved=false;
+    if(d>30.0f && !ResolveVehicle(api->read_u32(o+2496))) {
+      const uint32_t pos=scratch.data()+1300, matrix=scratch.data()+1316;
+      for(int i=0;i<3;++i) api->write_f32(pos+4*i,api->read_f32(player+20+4*i)-1.5f*api->read_f32(player+56+4*i)+(i==1 ? 0.1f : 0.0f));   // (1.5 m behind)
+      api->write_f32(pos+12,0);
+      for(int i=0;i<9;++i) api->write_f32(matrix+4*i,api->read_f32(player+32+4*i));
+      moved=MoveHuman(scratch,o,pos,matrix,0,true);
+    }
+    scratch.ctx.r3.u64=player; scratch.ctx.r4.u64=o; scratch.ctx.r5.u64=1;
+    const bool ok=scratch.Call(0x82483828) && api->read_u32(o+4128)==api->read_u32(player+68);
+    char line[200]; std::snprintf(line,sizeof(line),"Mission: the player %08X followed goes (%.0f m from this one): %s%s",api->read_u32(o+68),d,ok ? "it follows this player now" : "it couldn't be taken over",moved ? ", brought here" : ""); ProbeLog(line);
+  }
+}
+// Tailing (distance_display_on, on_tailing_close / far / good ...): 822E00E0,
+// once a frame, measures *0x8309ABEC to the watched object (its handle at
+// 0x8370E3C4) and starts the script's callback. "You've lost him" came while
+// another player was right behind the car: the player nearest to it counts.
+WmlGuestFunction original_tailing=nullptr;
+void TailingHook(WmlContext* c,uint8_t* b) {
+  const uint32_t h=api->read_u32(0x8370E3C4);
+  const uint32_t o=mission_anyone && h && h!=0xFFFFFFFFu && connected.load() && share_missions && IsMissionHost() && MissionActive() ? ResolveObject(h,120) : 0;
+  const int slot=o ? NearestPlayerTo(o,1e6f) : -1;
+  PlayerSwap swap(slot>=0 ? AvatarObjOf(slot) : 0);
+  original_tailing(c,b);
+}
+// notoriety_get 824D4290: "lose the police" ended when the mission host's own
+// stars were gone, with another player beside it still chased. The highest of
+// the players here counts (each character carries its player's levels,
+// WriteNotoriety).
+WmlGuestFunction original_notoriety_get=nullptr;
+void NotorietyGetHook(WmlContext* c,uint8_t* b) {
+  const uint32_t L=uint32_t(api->get_r(c,3)), top=Readable(L,12) ? api->read_u32(L+8) : 0;
+  original_notoriety_get(c,b);
+  if(!mission_anyone || !share_police || !top || !connected.load() || !share_missions || !IsMissionHost() || !MissionActive() || api->read_u32(L+8)!=top+8 || api->read_u32(top)!=3) return;
+  float most=api->read_f32(top+4); const float own=most; const uint64_t result=api->get_r(c,3);
+  for(int s=0;s<kSlots;++s) if(const uint32_t o=Present(s) ? AvatarObjOf(s) : 0; o && Readable(o,4252) && api->read_f32(o+1912)>0.0f) {
+    api->write_u32(L+8,top); api->set_r(c,3,L);
+    { PlayerSwap swap(o); original_notoriety_get(c,b); }
+    if(api->read_u32(L+8)==top+8 && api->read_u32(top)==3) most=std::max(most,api->read_f32(top+4));
+  }
+  api->write_u32(top,3); api->write_f32(top+4,most); api->write_u32(L+8,top+8); api->set_r(c,3,result);
+  if(most>own) { static unsigned logged=0; static uint64_t next=0; if(const uint64_t now=MonoMs(); logged<20 && now>=next) { ++logged; next=now+5000; char line[120]; std::snprintf(line,sizeof(line),"Mission: the police level asked for is another player's (%.0f, this player's %.0f)",most,own); ProbeLog(line); } }
+}
+// is_in_party 824D05E0 compares the person's leader with *0x8309ABEC: someone
+// who follows another player is in "the player's" party too. (lc04 asks it right
+// after party_add and took its own followers off again.) party_dismiss_all
+// 824D84B0 clears that one list only.
+WmlGuestFunction original_in_party=nullptr, original_dismiss_all=nullptr;
+void InPartyHook(WmlContext* c,uint8_t* b) {
+  const uint32_t L=uint32_t(api->get_r(c,3)), top=Readable(L,12) ? api->read_u32(L+8) : 0;
+  original_in_party(c,b);
+  if(!mission_anyone || !top || !connected.load() || !share_missions || !IsMissionHost() || !MissionActive() || api->read_u32(L+8)!=top+8 || api->read_u32(top)!=1 || api->read_u32(top+4)) return;
+  const uint64_t result=api->get_r(c,3);
+  for(int s=0;s<kSlots && !api->read_u32(top+4);++s) if(const uint32_t o=Present(s) ? AvatarObjOf(s) : 0; o && Readable(o,4252) && api->read_u32(o+2096)) {
+    api->write_u32(L+8,top); api->set_r(c,3,L);
+    PlayerSwap swap(o); original_in_party(c,b);
+  }
+  api->write_u32(L+8,top+8); api->set_r(c,3,result);
+}
+// is_player_in_vehicle 824D0A50: this game's player alone. "Find a car" waits
+// on it (vk08, wr02: while (not is_player_in_vehicle()) do thread_yield()): any
+// player's counts there. Asked once ("if"), it decides scenes and lines about
+// the mission host's own player: left as it is. A wait asks every frame from
+// the same script thread, so only after a second of that.
+WmlGuestFunction original_in_vehicle=nullptr;
+void InVehicleHook(WmlContext* c,uint8_t* b) {
+  const uint32_t L=uint32_t(api->get_r(c,3)), top=Readable(L,12) ? api->read_u32(L+8) : 0;
+  original_in_vehicle(c,b);
+  if(!mission_anyone || !top || !connected.load() || !share_missions || !IsMissionHost() || !MissionActive() || api->read_u32(L+8)!=top+8 || api->read_u32(top)!=1 || api->read_u32(top+4)) return;
+  static std::unordered_map<uint32_t,std::pair<uint64_t,uint64_t>> waits;   // (script thread: asked since, last)
+  const uint64_t now=MonoMs();
+  if(waits.size()>64) std::erase_if(waits,[&](const auto& w){ return MsSince(now,w.second.second)>2000; });
+  auto& w=waits[L];
+  if(MsSince(now,w.second)>300) w.first=now;
+  w.second=now;
+  if(MsSince(now,w.first)<1000) return;
+  for(int s=0;s<kSlots;++s) {
+    PlayerPose q;
+    if(s==my_slot.load() || !Present(s) || !RemotePoseOf(s,q) || q.vehicle<0) continue;
+    api->write_u32(top+4,1);
+    static unsigned logged=0;
+    if(logged++<20) { char line[140]; std::snprintf(line,sizeof(line),"Mission: it waits for the player to be in a car: %s is",SlotName(s).c_str()); ProbeLog(line); }
+    return;
+  }
+}
+void DismissAllHook(WmlContext* c,uint8_t* b) {
+  const uint64_t L=api->get_r(c,3);
+  original_dismiss_all(c,b);
+  if(!mission_anyone || !connected.load() || !share_missions || !IsMissionHost() || !MissionActive()) return;
+  const uint64_t result=api->get_r(c,3); const uint32_t top=Readable(uint32_t(L),12) ? api->read_u32(uint32_t(L)+8) : 0;
+  for(int s=0;s<kSlots;++s) if(const uint32_t o=Present(s) ? AvatarObjOf(s) : 0; o && Readable(o,4252) && api->read_u32(o+2096)) { api->set_r(c,3,L); PlayerSwap swap(o); original_dismiss_all(c,b); }
+  if(top) api->write_u32(uint32_t(L)+8,top);
+  api->set_r(c,3,result);
+}
+void PartyDismissHook(WmlContext* c,uint8_t* b) {
+  const uint32_t L=uint32_t(api->get_r(c,3)), top=Readable(L,12) ? api->read_u32(L+8) : 0;
+  original_party_dismiss(c,b);
+  if(!mission_anyone || !top || !connected.load() || !share_missions || !IsMissionHost()) return;
+  const uint32_t after=api->read_u32(L+8); const uint64_t result=api->get_r(c,3);
+  for(int s=0;s<kSlots;++s) if(const uint32_t o=Present(s) ? AvatarObjOf(s) : 0; o && Readable(o,4252) && api->read_u32(o+2096)) {
+    api->write_u32(L+8,top); api->set_r(c,3,L);
+    PlayerSwap swap(o); original_party_dismiss(c,b);
+  }
+  api->write_u32(L+8,after); api->set_r(c,3,result);
+}
 void MissionStartHook(WmlContext* c,uint8_t* b) {
+  MissionTriesReset();
+  if(!MissionActive()) MissionSyncReset();   // (what the last mission left, also without a session)
   view_holds_quiet_until=MonoMs()+kViewHoldQuietMs;   // (no new view hold while the mission loads: review_overnight M3)
   if(world_mode_shared && share_missions && connected.load() && running.load() && !applying_remote && !lock_starting) {   // (3.0 phase 2c: the mission lock)
     const uint32_t hash=uint32_t(api->get_r(c,3));
@@ -15368,7 +18813,7 @@ void MissionStartHook(WmlContext* c,uint8_t* b) {
     api->set_r(c,3,0);
     return;
   }
-  if(share_missions && connected.load() && running.load() && !hosting.load() && !applying_remote && !world_mode_shared) {
+  if(share_missions && connected.load() && running.load() && !hosting.load() && !applying_remote && !world_mode_shared && !host_dedicated.load()) {   // (a dedicated server plays none: in area mode there each game's missions are its own)
     static unsigned logged=0;
     if(logged++<10) ProbeLog("Mission start blocked: in co-op the host's missions are played");
     api->set_r(c,3,0);
@@ -15379,6 +18824,63 @@ void MissionStartHook(WmlContext* c,uint8_t* b) {
 // Every update (shared mode, connected): a granted start made here, the
 // holder's release, the session host's state and its holder leaving, and a
 // mission whose host left ended here.
+// The mission here ends because its host left: MissionLockTick (shared), and in
+// an area session the lost host (StrandedMission).
+void MissionLeftTick(GuestScratch& scratch,uint64_t now) {
+  if(lock_left_at) {
+    if(!MissionActive()) {
+      char line[120]; std::snprintf(line,sizeof(line),"Mission host left: the mission here is over (%u tries)",lock_left_tries); ProbeLog(line);
+      lock_left_at=0;
+      if(mission_return) mirror_return_at=now+1500;   // (UpdateMissionFollow: this player back where it stood before the mission)
+    } else if(lock_left_tries>=10 || now-lock_left_at>20000) {
+      char line[200]; std::snprintf(line,sizeof(line),"Mission host left: the mission here couldn't be ended (%u tries, %llu s; mission state %u, end timer %08X)",lock_left_tries,(unsigned long long)((now-lock_left_at)/1000),api->read_u32(kMissionState),api->read_u32(kMissionEndTimer)); ProbeLog(line);
+      lock_left_at=0;
+    } else if(now>=lock_left_next) {
+      lock_left_next=now+1000;
+      if(CutscenePlaying()) {
+        if(joiner_cutscene && !CutsceneEndNow(now)) lock_left_next=now+100;   // (3.0: its start's deferred begin first)
+        else if(joiner_cutscene) {
+          PeopleQuota(scratch,false,now); quota_paused_until=now+20000;
+          scratch.Call(0x821F9700);
+          joiner_cutscene=false;
+          ProbeLog("Mission host left during a cutscene here: cutscene ended first, the mission end follows");
+        }
+      } else {
+        // (server-1) 82215360 returns at once in mission state 5 (a mission started in the "failed, asking"
+        // state: MissionFailTidy; the 10 tries of the retried mission): running (4) first, so its failure timer
+        // is armed and the state machine ends it. The end leaves state 5 with no screen: tidied after.
+        const uint32_t state=api->read_u32(kMissionState);
+        if(state==5) { api->write_u32(kMissionState,4); ProbeLog("Mission host left: the mission here was in the game's \"failed\" state (5): set running so it can be ended"); }
+        scratch.ctx.r3.u64=0; scratch.ctx.r4.u64=0;
+        ++applying_remote; scratch.Call(0x82215360); --applying_remote;
+        ++lock_left_tries;
+        mirror_fail_tidy_since=now; mirror_fail_activity_text=false;
+        if(lock_left_tries==1 || lock_left_tries==5) { char line[160]; std::snprintf(line,sizeof(line),"Mission host left: mission end asked for here (try %u: mission state %u, end timer %08X)",lock_left_tries,state,api->read_u32(kMissionEndTimer)); ProbeLog(line); }
+      }
+    }
+  }
+}
+// An area session's host is the mission host: when it left (or the link to it
+// was lost) the mission it ran went on here without it - its people gone, no
+// objective, no end - and nothing ended it: only the shared mode's lock did
+// (test of 2026-12-23: still in the mission 44 s later). Ended here the same
+// way: called while not connected, with what the session's end clears kept.
+bool StrandedMission() { return lock_left_at || ((mirror_return_at || mirror_fail_tidy_since) && !connected.load()); }
+void StrandedMissionBegins(uint64_t now) {   // (after MissionLockEnd, whose resets it follows)
+  lock_left_at=now; lock_left_next=now; lock_left_tries=0; ++lock_n.ended_left;
+  Notify(running.load() ? "Co-op: the host left. The mission is over." : "Co-op: you left the session. The mission is over.");
+  ProbeLog("Host left during its mission: the mission ends here too");
+}
+void StrandedMissionTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
+  if(connected.load()) { if(!world_mode_shared) lock_left_at=0; return; }   // (back in: the host's mission starts here again if it still runs)
+  MissionLeftTick(scratch,now);
+  if(lock_left_at) return;
+  mirror_mission=false; mirrored_hash=0;
+  const bool through=!api->read_u32(0x82B3106C) && int32_t(api->read_u32(kMissionEndTimer))<0 && api->read_u32(kMissionState)!=5;   // (an activity's end asks nothing: state 0)
+  if(mirror_fail_tidy_since && !MissionFailTidy(scratch,"after the host left") && !through && MsSince(now,mirror_fail_tidy_since)<15000) return;
+  mirror_fail_tidy_since=0;
+  if(mirror_return_at && now>=mirror_return_at && !CutscenePlaying()) { mirror_return_at=0; MirrorReturn(scratch,player,now); }
+}
 void MissionLockTick(GuestScratch& scratch,uint64_t now) {
   const uint8_t me=my_slot.load();
   if(!world_mode_shared || !share_missions || me>=kSlots) return;
@@ -15419,6 +18921,8 @@ void MissionLockTick(GuestScratch& scratch,uint64_t now) {
     if(MissionActive()) {   // (review_phase2c L2: its trigger started it meanwhile)
       ProbeLog("Mission lock granted: the mission already runs here, not started again");
     } else {
+      // (server-1) Not in the game's "failed, asking" state a failure ended without its screen left (MissionFailTidy).
+      if(mirror_fail_tidy_since || int32_t(api->read_u32(0x8370DAE4))<=0) MissionFailTidy(scratch,"before this game's own mission start");
       ++lock_starting;
       scratch.ctx.r3.u64=hash;
       const bool called=scratch.Call(0x82212728);
@@ -15427,6 +18931,9 @@ void MissionLockTick(GuestScratch& scratch,uint64_t now) {
       if(started) ++lock_n.started;
       char line[120]; std::snprintf(line,sizeof(line),"Mission %08X %s (the mission lock granted)",hash,started ? "started here" : "didn't start here");
       ProbeLog(line);
+      // (The game refused it: not open in this save, or the player can't start one now. Said, and the lock
+      // let go at once rather than after its 15 s.)
+      if(!started) { Notify("Co-op: the mission couldn't be started here (is it open in this save?)."); MissionLockRelease(now,"the mission didn't start"); }
     }
   }
   if(IsMissionHost()) {
@@ -15458,30 +18965,7 @@ void MissionLockTick(GuestScratch& scratch,uint64_t now) {
   // once a second (it returns early in some states) until no mission runs, at
   // most 10 times. (review_phase4 L7) Never during a cutscene: the host's is
   // ended, any other (this game's own script's) is waited for, all within 20 s.
-  if(lock_left_at) {
-    if(!MissionActive()) {
-      char line[120]; std::snprintf(line,sizeof(line),"Mission host left: the mission here is over (%u tries)",lock_left_tries); ProbeLog(line);
-      lock_left_at=0;
-    } else if(lock_left_tries>=10 || now-lock_left_at>20000) {
-      ProbeLog("Mission host left: the mission here couldn't be ended (10 tries)");
-      lock_left_at=0;
-    } else if(now>=lock_left_next) {
-      lock_left_next=now+1000;
-      if(CutscenePlaying()) {
-        if(joiner_cutscene && !CutsceneEndNow(now)) lock_left_next=now+100;   // (3.0: its start's deferred begin first)
-        else if(joiner_cutscene) {
-          PeopleQuota(scratch,false,now); quota_paused_until=now+20000;
-          scratch.Call(0x821F9700);
-          joiner_cutscene=false;
-          ProbeLog("Mission host left during a cutscene here: cutscene ended first, the mission end follows");
-        }
-      } else {
-        scratch.ctx.r3.u64=0; scratch.ctx.r4.u64=0;
-        ++applying_remote; scratch.Call(0x82215360); --applying_remote;
-        ++lock_left_tries;
-      }
-    }
-  }
+  MissionLeftTick(scratch,now);
   if(host!=lock_last_host && host!=kNoMissionHost && host!=me) {   // (review_phase2c L3: the last mission host's mission id isn't the new one's; the lock's hash until its own comes)
     host_mission_hash=mission_lock_hash.load();
     host_mission=false;
@@ -15489,12 +18973,333 @@ void MissionLockTick(GuestScratch& scratch,uint64_t now) {
   if(lock_last_host!=kNoMissionHost && host==kNoMissionHost) ShowMissionMarkers(scratch);   // (free again: anyone may start one)
   lock_last_host=host;
 }
+extern std::unordered_map<uint32_t,uint32_t> level_people; extern std::unordered_map<uint32_t,uint64_t> asleep_sent;
 void MissionLockEnd() {   // (session over)
+  level_people.clear(); asleep_sent.clear();
   mission_lock=MissionLockHeld{}; mission_lock_slot=kNoMissionHost; mission_lock_hash=0;
   lock_pending_hash=0; lock_pending_late=false; lock_chain_hash=0; lock_start_hash=0; lock_granted_at=lock_active_at=0;
   lock_gen_seen=lock_gen_mine=lock_regone_gen=0;
   lock_last_host=kNoMissionHost; lock_other_host_at=lock_state_due=lock_mirror_at=0; lock_unseen_asked=0;
   lock_left_at=lock_left_next=0; lock_left_tries=0; lock_host_moved=false;
+  mirror_return_at=0; mirror_from_set=mirror_brought=false;   // (a tidy still owed stays: UpdateMissionMirror, the next session's start)
+}
+
+// ---- Activity scores for every player (issue #92, mod.ini activity_scores) ----
+// An activity is a mission for the engine (82212728, record +44 = 1), so every
+// game runs its own copy of the mission host's (the mirror), each with its own
+// score, and only what this game's own player does scores in it: Insurance
+// Fraud's hits come from the ragdoll contact 82265860 only for *0x8309ABEC
+// (823FEC48), Mayhem's handlers (821F2FF0 / 821F2EA0 / 821F2F48 / 821F3090)
+// take the attacker only when it is *0x8309ABEC. The HUD, the goal and the end
+// the players see are the mission host's, so the others' points went nowhere.
+// The running activity is *0x82B23B2C (+8 its phase, 5 = running; +12 its
+// state, whose vtable names the type):
+// - Insurance Fraud (state vtable 0x8204836C): the score is u32 state +40,
+//   added to only when a combo is banked (821BC090), printed (821BADD0) and
+//   tested against the goal (821BB020, level +16) every frame;
+// - Mayhem (0x820484E8): s32 state +80 against the goal +76, added through
+//   821F2AC8(state, points, r5 = 1: times the combo multiplier; 0 here), which
+//   also redraws the HUD; it does nothing in the state's phases 1 / 2 (+68),
+//   with scoring off (byte +112) or while this game's player is dead.
+// A game that mirrors sends what its own score grew by to the mission host
+// (kEventActivityScore 1), which adds it to its own; the mission host sends
+// its score and what it has counted from each game back (2), and that game
+// sets its own copy's score to it (plus what it sent since). So every HUD
+// shows one score and the goal is reached on every game together.
+struct ActivityScoreAt { uint32_t state=0, type=0, field=0; };
+const char* ActivityName(uint32_t type) { return type==2 ? "Insurance Fraud" : type==7 ? "Mayhem" : "activity"; }
+bool ActivityScoreHere(ActivityScoreAt& a) {
+  const uint32_t act=api->read_u32(0x82B23B2C);
+  if(!act || !Readable(act,16) || !api->read_u32(0x82B3106C)) return false;
+  const uint32_t st=api->read_u32(act+12);
+  if(!st || !Readable(st,152)) return false;
+  const uint32_t vt=api->read_u32(st);
+  if(vt==0x8204836Cu) { if(api->read_u32(act+8)!=5) return false; a={st,2,st+40}; return true; }
+  if(vt==0x820484E8u) { const uint32_t ph=api->read_u32(st+68); if(ph==1 || ph==2 || !api->read_u8(st+112)) return false; a={st,7,st+80}; return true; }
+  return false;
+}
+uint32_t MissionHashHere() { const uint32_t m=api->read_u32(0x82B3106C); return m && Readable(m,4) ? api->read_u32(m) : 0; }
+// Points onto this game's score: Mayhem's through its own adder (the HUD), Fraud's field (its HUD reads it every frame).
+bool ActivityAdd(GuestScratch& scratch,const ActivityScoreAt& a,uint32_t points) {
+  if(a.type==7) { scratch.ctx.r3.u64=a.state; scratch.ctx.r4.u64=points; scratch.ctx.r5.u64=0; return scratch.Call(0x821F2AC8); }
+  api->write_u32(a.field,api->read_u32(a.field)+points);
+  return true;
+}
+constexpr uint32_t kActivityPointsMax=10000000;   // (one message's points: Fraud's last level asks 215000 in all)
+struct ActivityShare {
+  uint32_t state=0, type=0;                   // the activity these counts are for (a new one: all start over)
+  uint32_t last=0;                            // a mirror: its own score as last read or written
+  uint64_t sent=0, acked=0;                   // a mirror: the points it sent, and those the mission host says it counted
+  uint32_t host_total=0; uint64_t host_at=0;  // a mirror: the mission host's score
+  std::array<uint64_t,kSlots> from{};         // the mission host: counted from each game
+  std::array<uint32_t,kSlots> told_total{}; std::array<uint64_t,kSlots> told_from{}, told_at{};
+  uint64_t next=0; bool noted=false;
+} activity_share;
+// Drug Trafficking and Escort are decided by things only the mission host's game has (its dealer, its girl and her client,
+// its van): a mirror's own copy of them failed by itself after half a minute ("driver lost") and took the panel with the
+// deals done / the pleasure and footage bars off the joiner's screen (test of 2026-12-23). A mirror's copy waits instead,
+// and its panel shows the mission host's numbers (kEventActivityScore 3: type, two numbers, mission, passed). 821A39C8 is
+// one update of the running activity (r3: +8 its phase, 6 passed, 7 failed; +12 its state; +32 its fade).
+constexpr uint32_t kTrafficking=0x82048460, kEscort=0x820482FC;
+struct ActivityPanel { uint32_t type=0, a=0, b=0, hash=0; bool passed=false; uint64_t at=0, passed_at=0; uint32_t level=0; } activity_panel;   // a mirror: as the mission host told last
+unsigned activity_holds=0, activity_fails_held=0;
+void ActivityShareEnd() { activity_share=ActivityShare{}; activity_panel=ActivityPanel{}; }
+bool ActivityPanelHere(uint32_t act,ActivityPanel& p) {
+  const uint32_t st=Readable(act,48) ? api->read_u32(act+12) : 0;
+  if(!st || !Readable(st,220)) return false;
+  const uint32_t level=api->read_u32(st+4);
+  p.type=api->read_u32(st); p.hash=MissionHashHere();
+  if((p.type!=kTrafficking && p.type!=kEscort) || !Readable(level,444)) return false;
+  if(p.type==kTrafficking) { p.a=api->read_u32(st+184); p.b=api->read_u32(level+440); return true; }
+  const int32_t whole=int32_t(api->read_u32(level+28));   // (the bars: footage taken, and 1 - footage time left, both 0 to 1)
+  const float footage=api->read_f32(st+28), pleasure=whole>0 ? 1.0f-float(int32_t(api->read_u32(st+76)))/float(whole) : 0.0f;
+  std::memcpy(&p.a,&footage,4); std::memcpy(&p.b,&pleasure,4);
+  return true;
+}
+// 822A68A8: the activity's "completed" page with its two questions. A mirror goes where the mission host goes: without its
+// own page (it covered that player's screen until a button was pressed) the activity goes on by itself, as with A.
+WmlGuestFunction original_completed_page=nullptr;
+void CompletedPageHook(WmlContext* c,uint8_t* b) {
+  const uint32_t lr=uint32_t(api->get_lr(c));
+  if(connected.load() && mirror_mission && !IsMissionHost() && lr>=0x821A3AC8u && lr<0x821A4C40u) { ProbeLog("Mission: this activity is passed; the mission host answers its page for everybody"); return; }
+  original_completed_page(c,b);
+}
+// Insurance Fraud's panel is made of what this game's own player does: the money of the dive that is on (state +48 times
+// the multipliers +64 .. +104), the hits (0x827E5EE8, +8 on) and a clock that only starts once this player is in the scoring
+// area. A joiner who watched saw 3:00, no hits and no money while the mission host flew through the traffic (test of
+// 2026-12-23). The mission host sends those (kEventActivityScore 4); 821BADD0, the panel's update, shows them on the
+// others while their own player isn't in a dive. The clock: 0x827DE89C, +552 its end, +556 what is left while it is held (-1: it runs).
+constexpr uint32_t kFraud=0x8204836C, kFraudHits=0x827E5EE8, kFraudClock=0x827DE89C, kFraudDive=0x827DF154, kFraudNow=0x827AA6E0, kClockWrap=1800000000u;
+struct FraudPanel { uint32_t dive=0, left=0, hash=0, hits=0; bool held=false; uint64_t at=0; } fraud_panel;
+uint32_t FraudDive(uint32_t st) {
+  uint64_t v=api->read_u32(st+48);
+  if(v) for(uint32_t o : {64u,72u,76u,80u,84u,88u,92u,96u,100u,104u}) v=std::min<uint64_t>(v*api->read_u32(st+o),2000000000u);
+  return uint32_t(v);
+}
+uint32_t ClockLeft(uint32_t clock,bool& held) {
+  held=api->read_u32(clock+556)!=0xFFFFFFFFu;
+  const int64_t left=held ? int64_t(int32_t(api->read_u32(clock+556))) : (int64_t(api->read_u32(clock+552))-int64_t(api->read_u32(kFraudNow))+kClockWrap)%kClockWrap;
+  return left<0 || left>3600000 ? 0u : uint32_t(left);
+}
+WmlGuestFunction original_fraud_panel=nullptr;
+void FraudPanelHook(WmlContext* c,uint8_t* b) {
+  const uint32_t st=uint32_t(api->get_r(c,3)); const uint64_t now=MonoMs();
+  if(!connected.load() || !share_missions || !share_activity_scores || !Readable(st,152)) { original_fraud_panel(c,b); return; }
+  if(IsMissionHost()) {
+    original_fraud_panel(c,b);
+    static FraudPanel told; static uint64_t told_at=0;
+    if(!Readable(st,152) || api->read_u32(st)!=kFraud) return;
+    FraudPanel p; p.dive=FraudDive(st); p.hits=api->read_u32(kFraudHits+8) ? api->read_u32(kFraudHits) : 0; p.hash=MissionHashHere(); p.left=ClockLeft(kFraudClock,p.held);
+    const bool news=p.dive!=told.dive || p.hits!=told.hits || p.held!=told.held || p.hash!=told.hash;
+    if(MsSince(now,told_at)>=(news ? 150u : 1000u)) {
+      told=p; told_at=now;
+      QueueEvent(Event{kEventActivityScore,{4,kFraud,p.dive,p.left|(p.held ? 0x80000000u : 0u),p.hash,p.hits},0});
+    }
+    return;
+  }
+  const FraudPanel p=fraud_panel;
+  const uint32_t level=api->read_u32(st+4);
+  if(!mirror_mission || !p.at || MsSince(now,p.at)>3000 || p.hash!=MissionHashHere() || !Readable(level,32)) { original_fraud_panel(c,b); return; }
+  bool held=false; const uint32_t left=ClockLeft(kFraudClock,held);
+  const uint32_t want=p.held ? p.left : p.left>uint32_t(MsSince(now,p.at)) ? p.left-uint32_t(MsSince(now,p.at)) : 0u;
+  if(held!=p.held || (left>want ? left-want : want-left)>700) {
+    api->write_u32(kFraudClock+556,p.held ? want : 0xFFFFFFFFu);
+    if(!p.held) api->write_u32(kFraudClock+552,uint32_t((uint64_t(api->read_u32(kFraudNow))+want)%kClockWrap));
+  }
+  const bool own=(api->read_u8(st+36)&0x80)!=0 || api->read_u32(st+48)!=0;   // (this player's own dive: its own numbers)
+  if(own) { original_fraud_panel(c,b); return; }
+  const uint32_t hits=api->read_u32(kFraudHits), on=api->read_u32(kFraudHits+8);
+  if(p.hits) { api->write_u32(kFraudHits,p.hits); api->write_u32(kFraudHits+8,1); }
+  original_fraud_panel(c,b);
+  if(p.hits) { api->write_u32(kFraudHits,hits); api->write_u32(kFraudHits+8,on); }
+  if(p.dive) {   // (as the function itself writes it for its own player: "+%s", up for 1.5 s from now)
+    const uint64_t r3=api->get_r(c,3);
+    { GuestScratch scratch(c); scratch.ctx.r3.u64=kFraudDive; scratch.ctx.r4.u64=0x82049B50; scratch.ctx.r5.u64=p.dive; scratch.ctx.r6.u64=api->read_u32(level+16); scratch.Call(0x822DA828); }
+    api->write_u32(kFraudDive+544,1500); api->write_u32(kFraudDive+548,api->read_u32(kFraudNow));
+    api->set_r(c,3,r3);
+  }
+}
+WmlGuestFunction original_activity_run=nullptr;
+void ActivityRunHook(WmlContext* c,uint8_t* b) {
+  const uint32_t act=uint32_t(api->get_r(c,3));
+  if(!connected.load() || !share_missions || !share_activity_scores || !Readable(act,48)) { original_activity_run(c,b); return; }
+  if(IsMissionHost()) {
+    static ActivityPanel told; static uint64_t told_at=0;
+    ActivityPanel p; const bool here=ActivityPanelHere(act,p);
+    original_activity_run(c,b);
+    if(!here || !Readable(act,48) || api->read_u32(act+8)==6) return;   // (passed: ActivityPassedTick tells it)
+    const uint64_t now=MonoMs();
+    const bool changed=p.type!=told.type || p.a!=told.a || p.b!=told.b || p.hash!=told.hash;
+    if(MsSince(now,told_at)>=2000 || (changed && MsSince(now,told_at)>=250)) {
+      told=p; told_at=now;
+      QueueEvent(Event{kEventActivityScore,{3,p.type,p.a,p.b,p.hash,0,api->read_u32(act+20)+1},0});
+    }
+    return;
+  }
+  if(!mirror_mission) { original_activity_run(c,b); return; }
+  const uint32_t st=api->read_u32(act+12);
+  const uint32_t type=st && Readable(st,220) ? api->read_u32(st) : 0;
+  const bool told=activity_panel.type==type && activity_panel.hash==MissionHashHere() && activity_panel.at;
+  if((type==kEscort || (type==kTrafficking && api->read_u32(st+28)>=2)) && told) {
+    ++activity_holds;
+    static unsigned logged=0; static uint32_t logged_for=0;
+    if(logged_for!=st && logged++<20) { logged_for=st; char line[160]; std::snprintf(line,sizeof(line),"Mission: %s here waits for %s's, its panel shows theirs",type==kEscort ? "Escort" : "Drug Trafficking",MhThe()); ProbeLog(line); }
+    if(activity_panel.level && activity_panel.level<=8) {   // (its level on the panel: 0x82820958 +8, from the names 821A3840 uses)
+      const uint32_t name=api->read_u32(0x8370D7F0+(activity_panel.level-1)*4);
+      if(name) api->write_u32(0x82820958+8,name);
+    }
+    if(activity_panel.passed && MsSince(MonoMs(),activity_panel.passed_at)<5000) {   // (as this function does it itself when the activity's own update says passed)
+      activity_panel=ActivityPanel{};
+      api->write_u32(act+8,6); api->write_u8(act+32,1); api->set_r(c,3,1);
+      ProbeLog("Mission: the mission host's activity is passed: here too");
+      return;
+    }
+    if(type==kEscort) {
+      api->write_u32(0x827DE630+16,activity_panel.a); api->write_u32(0x827DE878+16,activity_panel.b);
+    } else {   // (its own update writes the line: with its phase at 5 it does only that)
+      const uint32_t level=api->read_u32(st+4), phase=api->read_u32(st+28);
+      const uint32_t whole=Readable(level,444) ? api->read_u32(level+440) : 0;
+      if(whole) {
+        const uint32_t r3=st;
+        api->write_u32(st+184,activity_panel.a); api->write_u32(level+440,activity_panel.b); api->write_u32(st+28,5);
+        { GuestScratch scratch(c); scratch.ctx.r3.u64=r3; scratch.Call(0x821EDD48); }
+        api->write_u32(st+28,phase); api->write_u32(level+440,whole);
+      }
+    }
+    api->write_u8(act+32,0); api->set_r(c,3,1);
+    return;
+  }
+  original_activity_run(c,b);
+  if(Readable(act,48) && api->read_u32(act+8)==7) {   // (the mission host's game says when it is lost)
+    api->write_u32(act+8,5); api->write_u8(act+32,0); api->set_r(c,3,1); ++activity_fails_held;
+    static uint64_t next_log=0;
+    if(const uint64_t now=MonoMs(); now>=next_log) { next_log=now+10000; char line[160]; std::snprintf(line,sizeof(line),"Mission: this game's own copy of the activity (%08X) says failed: %s decides, it goes on (%u)",type,MhThe(),activity_fails_held); ProbeLog(line); }
+  }
+}
+void TakeActivityScore(GuestScratch& scratch,const Event& e,uint64_t now) {
+  ActivityShare& sh=activity_share;
+  ActivityScoreAt a;
+  const bool here=ActivityScoreHere(a);
+  if(e.a[0]==1) {   // (the mission host: a player's points)
+    if(!IsMissionHost() || e.origin>=kSlots) return;
+    if(!here || a.type!=e.a[1] || !e.a[2] || e.a[2]>kActivityPointsMax || (e.a[3] && e.a[3]!=MissionHashHere())) {
+      ++credit_n.adds_refused;
+      static unsigned logged=0;
+      if(logged++<20) { char line[220]; std::snprintf(line,sizeof(line),"Mission credit: %u points of slot %u for %s (mission %08X) not counted: %s",e.a[2],unsigned(e.origin),ActivityName(e.a[1]),e.a[3],!here ? "no such activity runs here now" : a.type!=e.a[1] ? "another activity runs here" : "not this mission, or not a score"); ProbeLog(line); }
+      return;
+    }
+    if(sh.state!=a.state) { sh=ActivityShare{}; sh.state=a.state; sh.type=a.type; }
+    const uint32_t before=api->read_u32(a.field);
+    if(!ActivityAdd(scratch,a,e.a[2])) { ++credit_n.adds_refused; return; }
+    if(api->read_u32(a.field)==before) api->write_u32(a.field,before+e.a[2]);   // (Mayhem's adder held it back: this player is down; the HUD follows at its next change)
+    sh.from[e.origin]+=e.a[2]; ++credit_n.adds; credit_n.points_added+=e.a[2];
+    static unsigned logged=0;
+    if(logged++<40) { char line[220]; std::snprintf(line,sizeof(line),"Mission credit: %u points of %s (slot %u) added to %s here: score %u -> %u (%llu from it so far)",e.a[2],SlotName(e.origin).c_str(),unsigned(e.origin),ActivityName(a.type),before,api->read_u32(a.field),(unsigned long long)sh.from[e.origin]); ProbeLog(line); }
+    return;
+  }
+  if(e.a[0]==4) {   // (a mirror: the mission host's Fraud panel)
+    if(!IsMissionHost() && e.origin==MissionHost()) fraud_panel=FraudPanel{e.a[2],e.a[3]&0x7FFFFFFFu,e.a[4],e.a[5],(e.a[3]&0x80000000u)!=0,now};
+    return;
+  }
+  if(e.a[0]==3 && !IsMissionHost() && e.origin==MissionHost()) {   // (a mirror: the mission host's panel)
+    // (passed counts for 5 s, and only for the activity that runs here: one that came as it ended was kept, and the next
+    // round of the same activity was "completed" on that screen as it began. Test of 2026-12-23.)
+    ActivityPanel& p=activity_panel;
+    const bool same=p.type==e.a[1] && p.hash==e.a[4];
+    if(e.a[5]) { if(api->read_u32(0x82B23B2C) && same) { p.passed=true; p.passed_at=now; } return; }
+    p=ActivityPanel{e.a[1],e.a[2],e.a[3],e.a[4],same && p.passed && MsSince(now,p.passed_at)<5000,now,p.passed_at,e.a[6]};
+    return;
+  }
+  if(e.a[0]!=2 || IsMissionHost() || e.origin!=MissionHost()) return;   // (a mirror: the mission host's score)
+  ++credit_n.totals_taken;
+  if(!here || a.type!=e.a[1] || !mirror_mission) {
+    if(!sh.noted) { sh.noted=true; char line[200]; std::snprintf(line,sizeof(line),"Mission credit: the mission host plays %s (score %u); %s: this player's points can't be counted there",ActivityName(e.a[1]),e.a[2],here ? "another activity runs here" : "it doesn't run here (the mirror didn't start it, or it isn't scoring yet)"); ProbeLog(line); }
+    return;
+  }
+  if(sh.state!=a.state) return;   // (ActivityScoreTick starts its counts first)
+  sh.host_total=e.a[2]; sh.host_at=now; sh.acked=std::max<uint64_t>(sh.acked,e.a[3]);
+  // This game's copy shows the mission host's score, plus its own points still on the way there.
+  const uint32_t cur=api->read_u32(a.field);
+  if(cur>sh.last && cur-sh.last<=kActivityPointsMax) return;   // (points made since the last tick: sent first)
+  const uint64_t pending=sh.sent>sh.acked ? sh.sent-sh.acked : 0;
+  const uint32_t want=uint32_t(std::min<uint64_t>(uint64_t(e.a[2])+pending,0x7FFFFFFFu));
+  if(want==cur) return;
+  if(want>cur && a.type==7) { if(!ActivityAdd(scratch,a,want-cur)) return; }
+  else api->write_u32(a.field,want);
+  sh.last=api->read_u32(a.field); ++credit_n.writes;
+  static unsigned logged=0;
+  if(logged++<20) { char line[200]; std::snprintf(line,sizeof(line),"Mission credit: %s here shows the mission host's score: %u -> %u (its %u, %llu of ours on the way)",ActivityName(a.type),cur,sh.last,e.a[2],(unsigned long long)pending); ProbeLog(line); }
+}
+// The mission host, passed (phase 6): its "completed" screen asks whether to go on. The others are told once it is
+// answered: told at once they went on to the next level alone, into a van the mission host was about to leave.
+void ActivityPassedTick() {
+  static uint32_t type=0, hash=0;
+  const uint32_t act=IsMissionHost() ? api->read_u32(0x82B23B2C) : 0;
+  const uint32_t st=act && Readable(act,48) ? api->read_u32(act+12) : 0;
+  const uint32_t phase=act && Readable(act,48) ? api->read_u32(act+8) : 0;
+  if(phase==6) {
+    if(const uint32_t t=st && Readable(st,4) ? api->read_u32(st) : 0; t==kTrafficking || t==kEscort) { type=t; hash=MissionHashHere(); }
+    return;
+  }
+  // (the screen is up in phase 3, the next level's, with the fade (+28) at 2 until it is answered; 9 or none: it ends)
+  if(!type) return;
+  if(act && Readable(act,48) && phase!=9 && api->read_u32(act+28)==2 && phase<=3) return;
+  QueueEvent(Event{kEventActivityScore,{3,type,0,0,hash,1},0});
+  ProbeLog("Mission: this activity is passed and its screen answered: the others are told");
+  type=0;
+}
+// Every update while connected.
+void ActivityScoreTick(GuestScratch& scratch,uint64_t now) {
+  (void)scratch;
+  if(share_activity_scores && share_missions) ActivityPassedTick();
+  if(!api->read_u32(0x82B23B2C) && activity_panel.at) activity_panel=ActivityPanel{};   // (over here: nothing of it for the next round)
+  ActivityShare& sh=activity_share;
+  if(!share_activity_scores || !share_missions) return;
+  ActivityScoreAt a;
+  if(!ActivityScoreHere(a)) { if(sh.state && !api->read_u32(0x82B23B2C)) sh=ActivityShare{}; return; }
+  if(sh.state!=a.state) {
+    sh=ActivityShare{}; sh.state=a.state; sh.type=a.type; sh.last=api->read_u32(a.field);
+    char line[200]; std::snprintf(line,sizeof(line),"Mission credit: %s runs here (%s), score %u: %s",ActivityName(a.type),IsMissionHost() ? "this game is the mission host" : mirror_mission ? "the mission host's, mirrored" : "this game's own",sh.last,
+      IsMissionHost() ? "the other players' points are added to it" : mirror_mission ? "this player's points go to the mission host" : "not shared");
+    ProbeLog(line);
+  }
+  if(now<sh.next) return;
+  sh.next=now+250;
+  const uint8_t me=my_slot.load(), host=MissionHost();
+  if(IsMissionHost()) {   // (its score and each game's share, on a change and every 2 s)
+    const uint32_t total=api->read_u32(a.field), hash=MissionHashHere();
+    for(int s=0;s<kSlots;++s) {
+      if(s==int(me) || !Present(s)) continue;
+      if(total==sh.told_total[s] && sh.from[s]==sh.told_from[s] && sh.told_at[s] && now-sh.told_at[s]<2000) continue;
+      if(sh.told_at[s] && now-sh.told_at[s]<500) continue;
+      sh.told_total[s]=total; sh.told_from[s]=sh.from[s]; sh.told_at[s]=now;
+      QueueEventTo(Event{kEventActivityScore,{2,a.type,total,uint32_t(std::min<uint64_t>(sh.from[s],0xFFFFFFFFu)),hash},0},uint8_t(s)); ++credit_n.totals_sent;
+    }
+    return;
+  }
+  if(!mirror_mission || host>=kSlots || host==me) { sh.last=api->read_u32(a.field); return; }
+  const uint32_t cur=api->read_u32(a.field);
+  if(cur>sh.last && cur-sh.last<=kActivityPointsMax) {
+    const uint32_t points=cur-sh.last;
+    QueueEventTo(Event{kEventActivityScore,{1,a.type,points,MissionHashHere()},0},host);
+    sh.sent+=points; ++credit_n.adds_sent; credit_n.points_sent+=points;
+    static unsigned logged=0;
+    if(logged++<40) { char line[200]; std::snprintf(line,sizeof(line),"Mission credit: %u points made here in %s (score %u -> %u) sent to the mission host (slot %u)",points,ActivityName(a.type),sh.last,cur,unsigned(host)); ProbeLog(line); }
+  }
+  sh.last=cur;
+}
+// The 10 s line (anything counted).
+void MissionCreditLog(uint64_t now) {
+  static uint64_t next=0;
+  if(now<next) return;
+  next=now+10000;
+  const MissionCreditCounts& n=credit_n;
+  if(n.opened || n.kills || n.local_only || n.adds_sent || n.adds || n.adds_refused || n.writes || n.crew_cars || n.crew_hidden || n.crew_shown) {
+    char line[420]; std::snprintf(line,sizeof(line),"Mission credit, 10 s: other players' hits let through on people invulnerable except to the player %u (only this game's player could hurt %u), kills among them %u; activity points sent to the mission host %u (in %u), added here %u (in %u, refused %u), scores sent %u / taken %u, set here %u; mission cars with a person in them streamed %u, own copies' people hidden %u, shown again %u",
+      n.opened,n.local_only,n.kills,n.points_sent,n.adds_sent,n.points_added,n.adds,n.adds_refused,n.totals_sent,n.totals_taken,n.writes,n.crew_cars,n.crew_hidden,n.crew_shown);
+    ProbeLog(line);
+  }
+  credit_n=MissionCreditCounts{};
 }
 
 // 3.0, mod.ini look_restore = 1 (appearance_feedback_research 3): the game
@@ -15669,7 +19474,7 @@ void UpdateBody(WmlContext* raw) {
   // players' characters and the copies still go a few at a time: v1 stopped
   // after the first update and left a client without its own traffic until a
   // restart.)
-  const bool leftovers=traffic_shared || peds_shared || avatars_cleaning || !car_copies.empty() || WorldCopiesLeft() || !orphan_drivers.empty() ||
+  const bool leftovers=traffic_shared || peds_shared || avatars_cleaning || StrandedMission() || (mirrored_hash && !connected.load()) || !car_copies.empty() || WorldCopiesLeft() || !orphan_drivers.empty() ||
                        std::any_of(remotes.begin(),remotes.end(),[](const Remote& r){ return r.avatar!=0; });
   // (3.0: the clothing pool's release window runs here too, once a second, but
   // isn't a leftover: it must not make the session-over block run every frame
@@ -15705,7 +19510,15 @@ void UpdateBody(WmlContext* raw) {
       for(auto& o:orphan_drivers) o.second=std::min(o.second,now);   // (let-go crews: no 4 s wait once it's over; still seated, 10 s more: final review F5)
       if(world_member_live) { WorldMemberReset(); world_member_live=false; }   // (the next session's area starts over: review A3-2)
       ShowMissionMarkers(scratch);
-      MissionLockEnd();   // (3.0 phase 2c)
+      if(!StrandedMission()) {
+        const bool stranded=mirrored_hash && share_missions && MissionActive() && MissionHashNow()==mirrored_hash;
+        const bool spot=mirror_from_set, brought=mirror_brought;
+        MissionLockEnd();   // (3.0 phase 2c)
+        if(stranded) { mirror_from_set=spot; mirror_brought=brought; StrandedMissionBegins(now); }
+      }
+      StrandedMissionTick(scratch,api->read_u32(0x8309ABEC),now);
+      StuckSceneTick(scratch,now);
+      ActivityShareEnd();
       RemoveHostIcons(scratch);   // (2.4: the host's mission markers)
       passed_mission_hash=0;   // (2.4: a next session's mission of the same hash can start)
       MissionCarsEnd(scratch);   // (2.4, mission_cars: this game's own mission vehicles hidden for the host's shown again)
@@ -15764,7 +19577,7 @@ void UpdateBody(WmlContext* raw) {
   if(!orphan_drivers.empty() && (!connected.load() || !running.load())) ReleaseOrphanDrivers(scratch,now);   // (2.2: let-go crews go after the session too, review F5)
   if (!Readable(player,4252) || api->read_u32(player+72)!=1) return;
   local_x=api->read_f32(player+20); local_y=api->read_f32(player+24); local_z=api->read_f32(player+28);
-  { PERF_SECTION("local pose"); CaptureLocalPose(player); if(connected.load()) { WatchLocalAnim(player,now); WatchStaleSeat(player,now); } ShareWorldState(scratch,player,now); }
+  { PERF_SECTION("local pose"); CaptureLocalPose(player); if(connected.load()) { PlayOwnTaunt(scratch,player,now); WatchLocalAnim(player,now); WatchStaleSeat(player,now); } ShareWorldState(scratch,player,now); }
   // A world owner's people's in-game effects (the attack arrows), once a
   // second, to the games that show them (3.0: every game in shared mode).
   if(OwnsWorld() && connected.load()) {
@@ -15844,8 +19657,11 @@ void UpdateBody(WmlContext* raw) {
     uint8_t extras[40];
     const unsigned extras_length=ReadExtras(scratch,player,extras);
     LookKeep(player,worn,length,morphs,morph_count,extras,extras_length,now);   // (3.0, look_restore)
+    // (Which cut each item is in this game's table, sent with the list: clothing.h PutCuts.)
+    std::vector<uint16_t> cuts;
+    if(worn_changed && clothing_cut_ids) cuts=WornCuts(worn_settle.settled.data(),unsigned(worn_settle.settled.size()));
     std::lock_guard lock(pose_mutex);
-    if(worn_changed) local_worn=worn_settle.settled;
+    if(worn_changed) { local_worn=worn_settle.settled; local_worn_cuts=std::move(cuts); }
     if(morph_count==128 && std::vector<float>(morphs,morphs+128)!=local_morphs)
       ProbeLog(("Local body sliders: "+MorphSummary(morphs,128)).c_str());
     local_morphs.assign(morphs,morphs+morph_count);
@@ -15893,6 +19709,19 @@ void UpdateBody(WmlContext* raw) {
   if(connected.load()) BrassCheck(now);   // (2.4: the game's ejected casings, once a second)
   if(share_police) UpdateResponseTarget(scratch,player,now);   // (the host's response target, 2.1; one left is called off)
   if(connected.load() && world_mode_shared) MissionLockTick(scratch,now);   // (3.0 phase 2c: the mission lock)
+  // (Dedicated server) It has no world to be a member of: with world_mode =
+  // area this game sees the other players and nothing of their worlds, and
+  // nobody's mission is shared. Said once a session (the mode is read at the
+  // game's start: hooks and the pose's flags go by it, so it isn't switched here).
+  if(connected.load() && host_dedicated.load() && !server_area_told) {
+    server_area_told=true;
+    if(!world_mode_shared) {
+      Notify("Co-op: this is a dedicated server. Set world_mode = shared in core\\WhompaysCoop\\mod.ini and restart to share the world and missions.");
+      ProbeLog("Dedicated server: this game runs world_mode = area, the server has no world to share: only the players are shown, each game's world and missions are its own (set world_mode = shared)");
+    } else ProbeLog("Dedicated server: the session host has no character and no world (world_mode = shared: every game runs the world around its own player)");
+  }
+  if(!connected.load()) server_area_told=false;
+  if(connected.load()) { ActivityScoreTick(scratch,now); MissionCreditLog(now); ShareLevelDeaths(now); }   // (issue #92)
   { PERF_SECTION("mission follow"); if(connected.load() && !IsMissionHost()) UpdateMissionFollow(scratch,player,now); }
   if(connected.load() && !IsMissionHost() && share_missions && (!world_mode_shared || MissionHost()!=kNoMissionHost)) HideMissionMarkers(scratch,now);   // (2c, shared: only while another game holds the mission lock)
   UpdateSoundWatch(scratch,now);   // (3.0: every game, the session host too)
@@ -15908,9 +19737,26 @@ void UpdateBody(WmlContext* raw) {
   if(connected.load() && !IsMissionHost() && share_missions && host_mission.load()) UpdateMissionIntro(scratch);
   if(connected.load() && !IsMissionHost()) ApplyHostHud(scratch);
   if(connected.load() && IsMissionHost() && share_missions && share_mission_icons) ShareMissionIcons(scratch,now);   // (2.4)
+  if(running.load()) AnimSlotsExtend(scratch);
+  if(running.load()) PeopleExtend(scratch);
+  if(connected.load()) SeatMemoryTick(player,now);
+  StuckSceneTick(scratch,now);
+  if(connected.load() && IsMissionHost() && share_missions) ShareMissionSleepers(now);   // (mission_anyone)
+  MissionTriggersTick(scratch,now);
+  if(!MissionActive() || api->read_u32(0x82B31080)==5) MissionTriesReset();
+  if(!MissionActive() && (!mission_groups.empty() || have_objective || have_help)) MissionSyncReset();
+  if(connected.load() && !world_mode_shared) StrandedMissionTick(scratch,player,now);   // (back in after a lost link: nothing owed from it)
   if(connected.load() && IsMissionHost() && share_missions && (share_mission_cars || share_player_mission_cars)) ShareMissionCars(now);   // (2.4, mission_cars; 3.0, player_mission_cars)
   { PERF_SECTION("mission mirror"); if(connected.load() && !IsMissionHost()) UpdateMissionMirror(scratch,player,now); }
   if(connected.load() && !IsMissionHost()) UpdateHostIcons(scratch,now);   // (2.4: the host's mission markers here)
+  ExplanationTick(scratch,now);
+  BlockingPageTick(now);
+  OwnPlayerSunkTick(scratch,player,now);
+  ShareAims(scratch,now);
+  CarsBackTick(scratch,player,now);
+  OwnPlayerBackTick(scratch,player,now);
+  if(connected.load() && !IsMissionHost()) SharedSeatTick(scratch,player,now);
+  if(connected.load() && !IsMissionHost()) DerbyTick(scratch,player,now);
   if(connected.load() && !IsMissionHost()) UpdateMissionCars(scratch,player,now);   // (2.4, mission_cars: after the mirror's state for this update)
   if(connected.load() && IsMissionHost()) CarsSolidTick(scratch,now);   // (3.0: cars made unsolid while this game mirrored, shown again since)
   if(connected.load() && !IsMissionHost()) UpdateSharedCutscene(scratch,now);
@@ -15936,7 +19782,7 @@ if(connected.load()) {
   { PERF_SECTION("replica"); if(connected.load() && !hosting.load()) UpdateReplica(scratch,now); }
   { PERF_SECTION("events"); if(connected.load()) ApplyEvents(scratch,now); }
   { PERF_SECTION("car parts"); if(connected.load()) { ShareCarParts(now); ApplyCarParts(scratch,now); } }   // (2.2.10)
-  { PERF_SECTION("movers"); if(connected.load()) MoverTick(now); }   // (2.2.20)
+  { PERF_SECTION("movers"); if(connected.load()) MoverTick(now); PropsDownTick(scratch,now); }   // (2.2.20)
   { PERF_SECTION("items");   // (2.2.19)
     static bool had=false;
     if(connected.load() && share_items) { had=true; if(world_mode_shared) { ItemOwnerTick(scratch,now); CheckItemCopies(scratch,now); } else if(hosting.load()) ItemOwnerTick(scratch,now); else if(!WorldStreamSeen() && !item_copies.empty()) ItemsEnd(scratch); else CheckItemCopies(scratch,now); }   // (3.0 phase 2c, shared: every game owns its items and shows the others')
@@ -16062,6 +19908,29 @@ std::string LocalIp() {
   freeaddrinfo(result);
   return text[0] ? text : "127.0.0.1";
 }
+// A LAN host's addresses the others can type (this network's and the virtual
+// LAN apps', no loopback or link-local): "192.168.1.20 or 26.12.0.7".
+std::string LanIps() {
+  char name[256]{};
+  if (gethostname(name, sizeof(name)) != 0) return LocalIp();
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  addrinfo* result = nullptr;
+  if (getaddrinfo(name, nullptr, &hints, &result) != 0 || !result) return LocalIp();
+  std::string out;
+  int count = 0;
+  for (addrinfo* r = result; r && count < 3; r = r->ai_next) {
+    const auto* a = reinterpret_cast<const sockaddr_in*>(r->ai_addr);
+    const uint32_t h = ntohl(a->sin_addr.s_addr);
+    if (!coopnet::LanAddress(a->sin_addr.s_addr) || h >> 24 == 127 || h >> 16 == 0xA9FE) continue;
+    char text[INET_ADDRSTRLEN]{};
+    inet_ntop(AF_INET, &a->sin_addr, text, sizeof(text));
+    if (out.find(text) != std::string::npos) continue;
+    out += (count++ ? " or " : "") + std::string(text);
+  }
+  freeaddrinfo(result);
+  return out.empty() ? LocalIp() : out;
+}
 
 void CloseSocket() {
   if (sock != INVALID_SOCKET) {
@@ -16082,6 +19951,12 @@ constexpr int kEosMaxPacket = 1170;
 // network thread starts.
 std::atomic<bool> use_eos{false};
 std::string eos_join_code;
+// LAN session (pause > CO-OP > Host Co-op (LAN), or joining an address on this
+// network): nothing is sent to, or read from, an address outside the local
+// network (coopnet::LanAddress), so the session can't be reached from the
+// internet even when the router lets the port through. Set by StartSession.
+std::atomic<bool> lan_only{false};
+std::atomic<uint32_t> lan_refused{0};   // packets from outside dropped this session
 std::string EosDisplayName();
 static_assert(sizeof(HudPacket) <= kEosMaxPacket && coopworld::kPoseInCar <= kEosMaxPacket &&
               sizeof(EventPacket) <= kEosMaxPacket && sizeof(CutscenePacket) <= kEosMaxPacket && sizeof(CarLookPacket) <= kEosMaxPacket &&
@@ -16103,14 +19978,19 @@ int NetSend(const void* data, int length, const sockaddr_in& to) {
 #ifdef WHOMPAYS_EOS
   if (use_eos.load()) return eos::Send(data, length, to);
 #endif
+  if (lan_only.load() && !coopnet::LanAddress(to.sin_addr.s_addr)) return length;
   return sendto(sock, reinterpret_cast<const char*>(data), length, 0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
 }
 int NetRecv(char* buffer, int capacity, sockaddr_in& from) {
 #ifdef WHOMPAYS_EOS
   if (use_eos.load()) return eos::Receive(buffer, capacity, from);
 #endif
-  int from_len = sizeof(from);
-  return recvfrom(sock, buffer, capacity, 0, reinterpret_cast<sockaddr*>(&from), &from_len);
+  for (;;) {
+    int from_len = sizeof(from);
+    const int n = recvfrom(sock, buffer, capacity, 0, reinterpret_cast<sockaddr*>(&from), &from_len);
+    if (n < 0 || !lan_only.load() || coopnet::LanAddress(from.sin_addr.s_addr)) return n;
+    if (lan_refused.fetch_add(1) == 0) ProbeLog("LAN only: a packet from outside this network was dropped (only this network is answered)");
+  }
 }
 
 // ---- Network thread (co-op v2) ----
@@ -16268,6 +20148,10 @@ void WorldViewsRefresh(uint32_t player,uint64_t now);
 // 10 s counts of the veto, the density share, the keep-alive, the parked
 // cars, the active owner and the evacuate (WorldShareLog).
 cw::SpawnView world_veto_views[kSlots]; int world_veto_count=0;
+uint64_t world_spawn_since=0;            // game thread: this session's first owner tick (0: none yet)
+uint64_t world_spawn_asked=0;            // game thread: this game's spawners last asked for a point or a spot (PeopleSpawnHook, TrafficSpotsVeto)
+bool world_spawner_off[kSlots]{};        // game thread: that game said it asks for none (kEventSpawner)
+unsigned world_spawner_skips=0;          // 10 s: views left out of the veto for it
 // (phase 3, review_phase2b H1 / M3) This game's eye as its last sent pose has
 // it, whether it is active (WorldOwnerTick), and per other player when its
 // last fresh active pose came and its eye then (the veto's 1.5 s hold).
@@ -16690,6 +20574,8 @@ void WorldRegistryOff() {
   for(auto& m:world_members) m=cw::Member{};
   world_on=false; world_slot=coopnet::kNoSlot; world_any_member=false; WorldProjEnded(0);
   world_spawns_on=false; world_view_count=0; world_veto_count=0; world_evac_until=0;
+  for(bool& off:world_spawner_off) off=false;
+  world_spawn_since=0;
   ProbeLog("World registry off (session over)");
 }
 
@@ -16731,18 +20617,26 @@ uint16_t FadeLeft(uint32_t start,uint32_t ms) {
 bool mission_cars_streaming=false;   // game thread (owner): the last tick's answer
 unsigned mission_cars_streamed=0;    // owner, 10 s: the mission vehicles that streamed in a tick (most)
 constexpr uint64_t kMissionCarsAckMs=10000;
+// (Three players and more) It streamed only while every member in the area said
+// it hides its own copies: one with other settings, one who had just joined, or
+// (shared) one anywhere in the city took the mission's cars away from all the
+// others. Every build that can join pairs a listed car with its own copy near
+// it (3.0's player_mission_cars), so nobody is waited for; and once they stream
+// in a mission they go on, also while no one is in the area for a moment.
 bool MissionCarsStream(uint64_t now) {
   if(!share_mission_cars || !share_missions || !share_traffic || !MissionActive()) return false;
-  bool any=false, all=true;
-  for(int s=0;s<kSlots;++s) if(world_members[s].in_area) {
-    any=true;
-    if(!mission_cars_ack[s] || now-mission_cars_ack[s]>kMissionCarsAckMs) all=false;
+  if(mission_cars_streaming) return true;
+  unsigned in_area=0, acked=0;
+  for(int s=0;s<kSlots;++s) if(world_members[s].in_area) { ++in_area; if(mission_cars_ack[s] && now-mission_cars_ack[s]<=kMissionCarsAckMs) ++acked; }
+  static uint64_t waiting_since=0;
+  if(!in_area || acked==in_area) waiting_since=0;
+  else if(!waiting_since) waiting_since=now;
+  if(waiting_since && now-waiting_since<5000) return false;   // (someone who has just joined says so within 2 s)
+  if(in_area && acked<in_area) {
+    static unsigned logged=0;
+    if(logged++<10) { char line[180]; std::snprintf(line,sizeof(line),"Mission cars (host): streaming though %u of %u players here haven't said they hide their own copies (mission_cars = 0 there, or just joined)",in_area-acked,in_area); ProbeLog(line); }
   }
-  if(any && all) return true;
-  if(!mission_cars_streaming) return false;
-  for(uint32_t h:world_mission_cars)   // (kept on: a player in a streamed one)
-    if(const cw::Entry* e=world_reg.Find(h)) if(!(e->flags&cw::kEntryExcluded) && PlayerSitsIn(h)) return true;
-  return false;
+  return in_area!=0;
 }
 // The registry's positions, flags, crews and authority, from the game objects (the owner, every tick).
 // 3.0 (the fades fix, findings 6): the story characters this game leaves out
@@ -16764,15 +20658,19 @@ void WorldRefresh(uint32_t player,uint64_t now) {
   // The players' cars here: this player's, each other player's character's
   // (and its seat), the car one is getting into. The driver's pose carries a
   // car; a car with players as passengers only, the first of them.
-  uint32_t in_car[kSlots]{}, seat[kSlots]{}, entering[kSlots]{};
+  uint32_t in_car[kSlots]{}, seat[kSlots]{}, entering[kSlots]{}, own_seat[kSlots]{};
   in_car[me]=api->read_u32(player+2496); seat[me]=api->read_u32(player+2500);
   for(int s=0;s<kSlots;++s) if(s!=me) {
-    if(const uint32_t av=AvatarObjOf(s)) if(ResolveVehicle(api->read_u32(av+2496))) { in_car[s]=api->read_u32(av+2496); seat[s]=api->read_u32(av+2500); }
+    if(const uint32_t av=AvatarObjOf(s)) if(ResolveVehicle(api->read_u32(av+2496))) {
+      in_car[s]=api->read_u32(av+2496); seat[s]=own_seat[s]=api->read_u32(av+2500);
+      if(PlayerPose q; RemotePoseOf(s,q) && q.vehicle>=0 && FindCar(q.vowner,q.vid)==ResolveVehicle(in_car[s])) own_seat[s]=q.seat;   // (for that car only)
+    }
     if(remotes[s].enter_car && now<remotes[s].enter_until) entering[s]=remotes[s].enter_car;
   }
   auto driver_of=[&](uint32_t h,uint32_t v) {
     if(!h) return -1;
-    for(int s=0;s<kSlots;++s) if(in_car[s]==h && seat[s]==0) return s;
+    if(in_car[me]==h && seat[me]==0) return int(me);
+    for(int s=0;s<kSlots;++s) if(s!=me && in_car[s]==h && own_seat[s]==0) return s;   // (the seat its own game has it in, not where its character sits here)
     int p=-1;
     for(int s=0;s<kSlots && p<0;++s) if(in_car[s]==h || entering[s]==h) p=s;
     if(p<0) return -1;
@@ -16810,6 +20708,21 @@ void WorldRefresh(uint32_t player,uint64_t now) {
         static unsigned logged=0;
         if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"Mission cars (host): mission car %08X (type %d) has a player in it: it streams with its passengers to the mission's end",e.local,int(VehicleType(v))); ProbeLog(line); }
       }
+      // (issue #92, mission_crew_cars = 1) Likewise one a person of the
+      // mission sits in, shown (a story character waiting in it, a target's
+      // driver): left out, each other game showed only its own copy of the car
+      // with its own copy of that person, its player got into that one, and
+      // this game then made the player's car again next to the real one.
+      if(share_crew_mission_cars && share_player_mission_cars && share_traffic && !player_car && MissionActive() && IsMissionHost() && world_mission_cars.count(e.local) && !world_mirror_cars.count(e.local) &&
+         world_player_mission_cars.size()<64 && !(api->read_u32(v+120)&0x08000000u)) {
+        uint32_t crew=0;
+        for(uint32_t st=0;st<4 && !crew;++st) if(const uint32_t h=SeatOccupant(v,st)) if(h!=api->read_u32(player+68) && !IsAvatarHandle(h)) if(const uint32_t o=ResolveHuman(h)) if(!(api->read_u32(o+120)&0x08000000u)) crew=h;
+        if(crew) {
+          world_player_mission_cars.insert(e.local); player_car=true; ++credit_n.crew_cars;
+          static unsigned logged=0;
+          if(logged++<20) { char line[200]; std::snprintf(line,sizeof(line),"Mission credit: mission car %08X (type %d) has a person of the mission in it (%08X): it streams with its people to the mission's end, the other games hide their own copy",e.local,int(VehicleType(v)),crew); ProbeLog(line); }
+        }
+      }
       if((share_mission_cars || player_car) && share_traffic && world_mission_cars.count(e.local) && !world_mirror_cars.count(e.local)) {   // (2.4, mission_cars = 1: streamed while MissionCarsStream says so; 3.0: a player's, always)
         const bool hid=(api->read_u32(v+120)&0x08000000u)!=0;
         const bool out=MissionActive() && (player_car ? hid && driver_of(e.local,v)<0 : !mission_cars_streaming || hid), was_out=(e.flags&cw::kEntryExcluded)!=0;   // (one its script hid - vehicle_hide, lc04's truck until its step - isn't shown there either; 3.0: a player's while nobody is in it)
@@ -16842,7 +20755,7 @@ void WorldRefresh(uint32_t player,uint64_t now) {
           w.parked=2; e.changed_at=now; ++world_share.parked_disturbed;
           static unsigned logged=0;
           if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"World (owner, shared): parked car %08X disturbed (%s): it streams from now on, this game's",e.local,disturbed); ProbeLog(line); }
-        } else w.why=kWhyParked;
+        } else if(!parked_shared) w.why=kWhyParked;
       }
       e.flags=uint8_t((e.flags&~(cw::kEntryRest|cw::kEntryInactive))|(rest ? cw::kEntryRest : 0)|(w.why ? cw::kEntryInactive : 0));
       // Authority (F2): a player in it or getting in; back 1 s after it rests with nobody.
@@ -17277,6 +21190,50 @@ Event MoverEventOf(uint32_t m,uint32_t uid,uint32_t sub,uint32_t step) {
   }
   return e;
 }
+// ---- Props that are down (2026-12-24) ----
+// A street light and a mailbox lay on the host's street and stood on a joiner's: only the moment a prop comes loose was told,
+// and a game that loads its street later (it came near, or came back) has everything standing. So every game keeps what is
+// down round its player and tells the others near it again and again (step 4); what still stands there comes loose. Down for
+// as long as one game near it has it down; a street everybody left comes back whole, as in the game alone.
+struct PropDown { uint32_t sub=0, x=0, z=0; float pos[3]{}; uint64_t told=0; };
+std::unordered_map<uint32_t,PropDown> props_down;                 // game thread: by uid
+unsigned props_down_told=0, props_down_put=0, props_down_up=0;    // 10 s
+void PropIsDown(uint32_t m,uint32_t uid,uint32_t sub) {
+  if(props_down.size()>=400 && !props_down.count(uid)) return;
+  PropDown& p=props_down[uid]; const Event e=MoverEventOf(m,uid,sub,4);
+  p.sub=sub; p.x=e.a[5]; p.z=e.a[7]; for(int i=0;i<3;++i) p.pos[i]=api->read_f32(m+20+i*4);
+}
+uint32_t MoverByUid(GuestScratch& scratch,uint32_t uid,uint32_t sub) {
+  for(uint32_t sb:{sub,255u}) { scratch.ctx.r3.u64=uid; scratch.ctx.r4.u64=sb; if(scratch.Call(0x824995B0) && scratch.ctx.r3.u32) return scratch.ctx.r3.u32; }
+  return 0;
+}
+void PropsDownTick(GuestScratch& scratch,uint64_t now) {
+  static uint64_t next=0, logged=0; static uint32_t last=0;
+  if(now<next || !share_props || !connected.load()) { if(!connected.load() && !props_down.empty()) props_down.clear(); return; }
+  next=now+100;
+  if(now-logged>10000) {
+    logged=now;
+    if(props_down_told || props_down_put || props_down_up) { char line[180]; std::snprintf(line,sizeof(line),"Props down: %u known round here, told %u, put down here for another game %u, standing again here %u",unsigned(props_down.size()),props_down_told,props_down_put,props_down_up); ProbeLog(line); }
+    props_down_told=props_down_put=props_down_up=0;
+  }
+  // One a time, in turn: 10 a second at most, each every 6 s at most.
+  auto it=props_down.find(last); if(it!=props_down.end()) ++it; if(it==props_down.end()) it=props_down.begin();
+  if(it==props_down.end()) return;
+  last=it->first;
+  PropDown& p=it->second;
+  if(now-p.told<6000) return;
+  p.told=now;
+  const float dx=local_x.load()-p.pos[0], dz=local_z.load()-p.pos[2];
+  const uint32_t m=MoverByUid(scratch,it->first,p.sub);
+  if(m && Readable(m,420) && !(api->read_u8(m+416)&0x80)) { ++props_down_up; props_down.erase(it); return; }   // (its street was loaded anew here)
+  if(dx*dx+dz*dz>140.0f*140.0f) { props_down.erase(it); return; }
+  bool other=false;
+  for(int s=0;s<kSlots && !other;++s) if(const uint32_t av=AvatarObjOf(s)) { const float ax=api->read_f32(av+20)-p.pos[0], az=api->read_f32(av+28)-p.pos[2]; other=ax*ax+az*az<140.0f*140.0f; }
+  if(!other) return;
+  Event e{kEventMover,{it->first,(p.sub&0xFF)|4u<<8|uint32_t(my_slot.load()&15)<<12},0};
+  std::memcpy(&e.a[2],p.pos,12); e.a[5]=p.x; e.a[7]=p.z;
+  QueueEvent(e); ++props_down_told;
+}
 void MoverLooseHook(WmlContext* c,uint8_t* b) {
   const uint32_t m=uint32_t(api->get_r(c,3)), lr=uint32_t(api->get_lr(c));
   uint32_t uid=0, sub=0;
@@ -17294,6 +21251,7 @@ void MoverLooseHook(WmlContext* c,uint8_t* b) {
   if(slot!=int(my_slot.load())) { ++movers_refused; return; }   // (the deciding game's comes)
   original_mover_loose(c,b);
   mover_claims[uid]={slot,now};
+  PropIsDown(m,uid,sub);
   // 2.2.22: told only when another player is within 150 m (the host sent 165
   // events in 10 s for its traffic's knock-overs anywhere).
   { bool near_other=false; for(int s2=0;s2<kSlots && !near_other;++s2) if(const uint32_t av=AvatarObjOf(s2)) { const float dx=api->read_f32(av+20)-api->read_f32(m+20), dz=api->read_f32(av+28)-api->read_f32(m+28); near_other=dx*dx+dz*dz<150.0f*150.0f; }
@@ -17301,7 +21259,160 @@ void MoverLooseHook(WmlContext* c,uint8_t* b) {
   QueueEvent(MoverEventOf(m,uid,sub,1)); ++movers_sent;
   if(mover_tracks.size()<16) mover_tracks.push_back({m,uid,sub,now,now+100,0});
 }
+// "Destroy the lab equipment" (lc01, lc10, vk06a, the barrio stronghold): a
+// level object's script record is at mover+220 (list 0x8370FE88, next +4, name
+// hash +72, the mover +152, on_mover_destroyed's callback +168), its hit
+// points at *(mover+324). 8249DF40 takes the damage and starts the callback
+// once they are gone - in the game of the player who broke it, never in the
+// mission host's, whose mission waited for good. So a mirror tells the mission
+// host, whose own one breaks the same way, or, that room not being loaded
+// there, has its callback started. Each one counts once.
+std::unordered_set<uint32_t> mission_movers_done; uint32_t mission_movers_of=0;   // game thread: broken in this mission (names), the mission's hash
+bool MissionMoverDone(uint32_t name) {   // (true: it had been already)
+  if(const uint32_t hash=MissionHashNow(); hash!=mission_movers_of) { mission_movers_done.clear(); mission_movers_of=hash; }
+  return !mission_movers_done.insert(name).second;
+}
+uint32_t MissionMoverRecord(uint32_t m) {   // (one the running mission waits for, or 0)
+  if(!mission_anyone || !share_missions || !connected.load() || !MissionActive() || !Readable(m,420)) return 0;
+  const uint32_t rec=api->read_u32(m+220), state=api->read_u32(m+324);
+  return Readable(rec,184) && Readable(state,136) && api->read_u32(rec+168)!=0xFFFFFFFFu && int32_t(api->read_u32(state))>0 ? rec : 0;
+}
+void MissionMoverBroken(uint32_t m,uint32_t handle,uint32_t name,uint32_t kind) {   // (after its damage: gone, or without hit points)
+  const bool there=Readable(m,420) && api->read_u32(m+68)==handle && Readable(api->read_u32(m+324),4);
+  if(there && int32_t(api->read_u32(api->read_u32(m+324)))>0) return;
+  if(MissionMoverDone(name)) return;
+  if(!MirrorsMission() || MissionHost()>=kSlots) return;
+  QueueEventTo(Event{kEventMissionMover,{name,MissionHashNow(),kind},0},MissionHost());
+  char line[140]; std::snprintf(line,sizeof(line),"Mission: level object %08X broken here: the mission host (slot %u) is told",name,unsigned(MissionHost())); ProbeLog(line);
+}
+void TakeMissionMover(GuestScratch& scratch,const Event& e,uint32_t avatar,const char* who) {
+  if(!mission_anyone || !share_missions || !IsMissionHost() || !MissionActive() || e.a[1]!=MissionHashNow()) return;
+  const uint32_t head=api->read_u32(0x8370FE88);
+  uint32_t rec=0;
+  for(uint32_t r=head, guard=0;r && guard<1024 && Readable(r,184);++guard) { if(api->read_u32(r+72)==e.a[0]) { rec=r; break; } r=api->read_u32(r+4); if(r==head) break; }
+  char line[200];
+  const uint32_t callback=rec ? api->read_u32(rec+168) : 0xFFFFFFFFu;
+  if(callback==0xFFFFFFFFu) { std::snprintf(line,sizeof(line),"Mission: level object %08X broken by %s: nothing here waits for it",e.a[0],who); ProbeLog(line); return; }
+  const uint32_t m=api->read_u32(rec+152);
+  const bool loaded=Readable(m,420) && api->read_u32(m+72)==3 && api->read_u32(m+220)==rec && Readable(api->read_u32(m+324),136) && api->read_u32(m+216);
+  if((loaded && int32_t(api->read_u32(api->read_u32(m+324)))<=0) || MissionMoverDone(e.a[0])) { std::snprintf(line,sizeof(line),"Mission: level object %08X broken by %s: broken here already",e.a[0],who); ProbeLog(line); return; }
+  bool broken=false;
+  if(loaded) {
+    const uint32_t handle=api->read_u32(m+68), by=avatar ? avatar : api->read_u32(0x8309ABEC);
+    ++replicated_depth;
+    scratch.ctx.r3.u64=m; scratch.ctx.r4.u64=100000; scratch.ctx.r5.u64=e.a[2]<16 ? e.a[2] : 0; scratch.ctx.r6.u64=by; scratch.ctx.r7.u64=0; scratch.ctx.r8.u64=0; scratch.ctx.r9.u64=0;
+    scratch.Call(0x8249DF40);
+    --replicated_depth;
+    broken=!Readable(m,420) || api->read_u32(m+68)!=handle || !Readable(api->read_u32(m+324),4) || int32_t(api->read_u32(api->read_u32(m+324)))<=0;
+  }
+  bool ran=broken;
+  if(!broken) {   // (as 8249DF40 starts it: the thread keeps the entry at +48)
+    const uint32_t entry=0x83131A70u+uint32_t(int32_t(callback)>>16)*20;
+    if(Readable(entry,20)) {
+      scratch.ctx.r3.u64=api->read_u32(entry+12); scratch.ctx.r4.u64=0; scratch.ctx.r5.u64=0; scratch.ctx.r6.u64=0;
+      if(scratch.Call(0x824C0160) && scratch.ctx.r3.u32) { api->write_u32(scratch.ctx.r3.u32+48,entry); ran=true; }
+    }
+  }
+  std::snprintf(line,sizeof(line),"Mission: level object %08X broken by %s: %s",e.a[0],who,broken ? "broken here too, the mission's on_mover_destroyed runs" : ran ? "not loaded here, the mission's on_mover_destroyed runs" : "its on_mover_destroyed couldn't be started"); ProbeLog(line);
+}
+// "Go there" (on_trigger): the game's scan runs a trigger for every player's
+// character in this game's world - another player's too, so its arrival counts
+// while its character is here (130 - 230 m). Farther off nobody arrived: lc01's
+// lab, entered by a joiner while the mission host stood across the city, stayed
+// closed, and its script broke on the equipment shot there (the lab it was in
+// unset: the game closed). A mirror runs the same script with the same triggers:
+// it tells the mission host, which starts the callback for a player it has no
+// character of, as 824E9120 does (action 0: +332 in, +336 out; the arguments
+// "#PLAYER#" and +388). Triggers: list 0x8370FE94, next +264, name hash +280,
+// +284 0x10 off, +286 / +292 how often it may and did. Only callbacks named
+// after the running mission: a level's own ones (a shop, a crib's door) are
+// for the player who is there alone.
+struct PendingTrigger { uint32_t name, mission; uint8_t slot; bool in; uint64_t until; };
+std::vector<PendingTrigger> pending_triggers;            // game thread (mission host)
+std::set<std::pair<uint32_t,uint8_t>> told_triggers;     // game thread (mission host): entered by a player without a character here (name, slot): not a second time once it has one
+uint32_t told_triggers_of=0;
+// No mission runs, or this one has failed: a retry has the same name and starts with everything unbroken and nobody anywhere.
+void MissionTriesReset() { mission_movers_done.clear(); mission_movers_of=0; told_triggers.clear(); told_triggers_of=0; pending_triggers.clear(); }
+std::string GuestText(uint32_t at,unsigned most) { std::string s; for(unsigned i=0;i<most && Readable(at+i,1);++i) { const char ch=char(api->read_u8(at+i)); if(!ch) break; s+=ch; } return s; }
+uint32_t MissionTriggerEntry(uint32_t trigger,bool in) {   // (its callback's entry in 0x83131A70, if it is the running mission's)
+  if(!Readable(trigger,392) || api->read_u32(trigger+328)!=0) return 0;
+  const uint32_t callback=api->read_u32(trigger+(in ? 332 : 336)), mission=api->read_u32(0x82B3106C);
+  if(callback==0xFFFFFFFFu || !Readable(mission,36)) return 0;
+  const uint32_t entry=0x83131A70u+uint32_t(int32_t(callback)>>16)*20;
+  if(!Readable(entry,20)) return 0;
+  std::string name=GuestText(mission+4,31);
+  if(const size_t first=name.find('_'); first!=name.npos) if(const size_t second=name.find('_',first+1); second!=name.npos) name.resize(second);
+  return !name.empty() && GuestText(api->read_u32(entry+12),63).starts_with(name) ? entry : 0;
+}
+WmlGuestFunction original_trigger_run=nullptr;
+void TriggerRunHook(WmlContext* c,uint8_t* b) {
+  const uint32_t trigger=uint32_t(api->get_r(c,3)), who=uint32_t(api->get_r(c,4)); const bool in=(api->get_r(c,5)&0xFF)!=0;
+  if(!mission_anyone || !share_missions || !connected.load() || !MissionActive() || !Readable(trigger,392)) { original_trigger_run(c,b); return; }
+  const uint32_t name=api->read_u32(trigger+280);
+  if(IsMissionHost()) {
+    if(told_triggers_of==MissionHashNow() && !told_triggers.empty()) if(const int s=who!=api->read_u32(0x8309ABEC) && Readable(who,4252) ? AvatarSlotOf(who) : -1; s>=0) {
+      const auto it=told_triggers.find({name,uint8_t(s)});
+      if(it!=told_triggers.end()) { if(in) { api->set_r(c,3,1); return; } told_triggers.erase(it); }
+    }
+    original_trigger_run(c,b);
+    return;
+  }
+  const bool tell=MirrorsMission() && who && who==api->read_u32(0x8309ABEC) && MissionTriggerEntry(trigger,in);
+  original_trigger_run(c,b);
+  if(!tell || !(api->get_r(c,3)&0xFF) || MissionHost()>=kSlots) return;
+  QueueEventTo(Event{kEventMissionTrigger,{name,MissionHashNow(),in ? 1u : 0u},0},MissionHost());
+}
+void TakeMissionTrigger(const Event& e,uint64_t now) {
+  if(!mission_anyone || !share_missions || !IsMissionHost() || !MissionActive() || e.a[1]!=MissionHashNow() || e.origin>=kSlots) return;
+  if(pending_triggers.size()<64) pending_triggers.push_back({e.a[0],e.a[1],uint8_t(e.origin),e.a[2]==1,now+3000});   // (its script may be a step ahead of this one: the trigger gets 3 s to be turned on)
+}
+void MissionTriggersTick(GuestScratch& scratch,uint64_t now) {   // (mission host, every update, and before an event that builds on them)
+  if(pending_triggers.empty()) return;
+  const uint32_t hash=MissionHashNow();
+  if(!hash || hash!=told_triggers_of) { told_triggers.clear(); told_triggers_of=hash; }
+  std::array<bool,kSlots> waits{};   // (one player's in their order)
+  for(auto it=pending_triggers.begin();it!=pending_triggers.end();) {
+    const PendingTrigger p=*it;
+    if(waits[p.slot]) { ++it; continue; }
+    if(p.mission!=hash || !IsMissionHost() || !connected.load()) { it=pending_triggers.erase(it); continue; }
+    const uint32_t avatar=AvatarObjOf(p.slot);
+    if(avatar && !told_triggers.count({p.name,p.slot})) { it=pending_triggers.erase(it); continue; }   // (its character is here: this game's own scan sees it)
+    const uint32_t head=api->read_u32(0x8370FE94);
+    uint32_t trigger=0;
+    for(uint32_t t=head, guard=0;t && guard<4096 && Readable(t,392);++guard) { if(api->read_u32(t+280)==p.name) { trigger=t; break; } t=api->read_u32(t+264); if(t==head) break; }
+    const uint32_t entry=trigger ? MissionTriggerEntry(trigger,p.in) : 0;
+    const bool off=trigger && (api->read_u8(trigger+284)&0x10);
+    if((!entry || (off && p.in)) && now<p.until) { waits[p.slot]=true; ++it; continue; }
+    it=pending_triggers.erase(it);
+    const unsigned most=trigger ? api->read_u8(trigger+286) : 0, times=trigger ? api->read_u8(trigger+292) : 0;
+    char line[200];
+    bool ran=false;
+    if(entry && !(off && p.in) && !(p.in && most && most<=times)) {
+      scratch.ctx.r3.u64=api->read_u32(entry+12); scratch.ctx.r4.u64=0; scratch.ctx.r5.u64=0; scratch.ctx.r6.u64=0;
+      const std::string callback=GuestText(api->read_u32(entry+12),63);
+      if(scratch.Call(0x824C0160) && scratch.ctx.r3.u32) {
+        const uint32_t thread=scratch.ctx.r3.u32;
+        scratch.ctx.r3.u64=api->read_u32(0x8309ABEC);
+        if(scratch.Call(0x824C0030)) { const uint32_t text=scratch.ctx.r3.u32; scratch.ctx.r3.u64=thread; scratch.ctx.r4.u64=text; ran=scratch.Call(0x824C5260); }
+        scratch.ctx.r3.u64=thread; scratch.ctx.r4.u64=api->read_u32(trigger+388); scratch.Call(0x824C5260);
+      }
+      if(p.in) { if(most) api->write_u8(trigger+292,uint8_t(std::min(times+1,255u))); told_triggers.insert({p.name,p.slot}); } else told_triggers.erase({p.name,p.slot});
+      std::snprintf(line,sizeof(line),"Mission: %s %s %08X, far from this player: %s %s",SlotName(p.slot).c_str(),p.in ? "reached" : "left",p.name,callback.c_str(),ran ? "runs" : "couldn't be started");
+    } else std::snprintf(line,sizeof(line),"Mission: %s %s %08X, far from this player: nothing here waits for it (%s)",SlotName(p.slot).c_str(),p.in ? "reached" : "left",p.name,!trigger ? "no such trigger" : !entry ? "no callback" : off ? "turned off" : "used up");
+    static unsigned logged=0; if(logged++<200) ProbeLog(line);
+  }
+}
+void MoverDamage(WmlContext* c,uint8_t* b);
 void MoverDamageHook(WmlContext* c,uint8_t* b) {
+  const uint32_t m=uint32_t(api->get_r(c,3)), kind=uint32_t(api->get_r(c,5)), rec=replicated_depth ? 0 : MissionMoverRecord(m);
+  if(!rec) { MoverDamage(c,b); return; }
+  const uint32_t handle=api->read_u32(m+68), name=api->read_u32(rec+72);
+  // (broken already as far as the mission goes, its room loaded here only now: a second time would count twice)
+  if(mission_movers_of==MissionHashNow() && mission_movers_done.count(name)) { const uint32_t was=api->read_u32(rec+168); api->write_u32(rec+168,0xFFFFFFFFu); MoverDamage(c,b); if(Readable(rec,184) && api->read_u32(rec+72)==name) api->write_u32(rec+168,was); return; }
+  MoverDamage(c,b);
+  MissionMoverBroken(m,handle,name,kind);
+}
+void MoverDamage(WmlContext* c,uint8_t* b) {
   if(!share_props || !connected.load() || replicated_depth || !(world_mode_shared ? world_actions : WorldActionsWith(0)) || world_boom_depth || replaying_proj || explosion_depth) { original_mover_damage(c,b); return; }
   const uint32_t lr=uint32_t(api->get_lr(c));
   int cause=CauseSlot(uint32_t(api->get_r(c,6)));
@@ -17338,6 +21449,19 @@ void MoverTick(uint64_t now) {
 void MoverEvent(GuestScratch& scratch,const Event& e,uint64_t now) {
   if(!share_props) return;
   const uint32_t uid=e.a[0], sub=e.a[1]&0xFF, step=(e.a[1]>>8)&15, from=(e.a[1]>>12)&15;
+  if(step==4) {   // (down in the sender's street, a while ago maybe: PropsDownTick)
+    const uint32_t m=MoverByUid(scratch,uid,sub);
+    if(!m || !Readable(m,420)) return;   // (not loaded here, or gone here too: told again in 6 s)
+    if(!(api->read_u8(m+416)&0x80)) {
+      ++replicated_depth;
+      const uint32_t state=api->read_u32(m+324);
+      if(Readable(state,136)) { api->write_u32(state+4,0); api->write_u32(state+132,api->read_u32(state+132)&0x7FFFFFFFu); }
+      scratch.ctx.r3.u64=m; scratch.ctx.r4.u64=1; scratch.Call(0x82499988);
+      --replicated_depth; ++props_down_put;
+    }
+    PropIsDown(m,uid,sub);
+    return;
+  }
   auto& cl=mover_claims[uid];
   if(cl.slot>=0 && int(from)!=cl.slot && now-cl.at<10000 && !(int(from)<cl.slot && now-cl.at<300)) return;   // (another game decides it)
   cl={int(from),now};
@@ -17358,6 +21482,7 @@ void MoverEvent(GuestScratch& scratch,const Event& e,uint64_t now) {
   // isn't the 36 bytes written (M). Loose here, its own physics from there.
   --replicated_depth;
   ++movers_applied;
+  PropIsDown(m,uid,sub);
 }
 // 82138AE8 (ExplosionHook, before the explosion runs). Host: a prop's death
 // or a car's second explosion near a member goes to the members (each game
@@ -17687,6 +21812,8 @@ void DescribeSeated(uint32_t o,const cw::Entry& e,cw::SeatedRec& r,const float* 
   r.id=e.local; r.car=e.car; r.seat=e.seat; r.team=TeamOf(o); r.weapon=WorldWeapon(o); r.flags=uint8_t(WorldPedFlags(o,e)|cw::kPedSeated);
   if(ext && ref && WorldFireExt(e,o,ref,MonoMs(),*ext)) r.weapon|=cw::kWeaponFire;
 }
+bool PaintThere(const std::vector<uint8_t>& look);
+extern std::unordered_map<uint32_t,uint64_t> unpainted_cars; unsigned late_paints=0;
 // A create (WWC1) with its tail: the name and look of a person (ReadLook,
 // the 8238B0B8 block), the paint of a car (ReadCarLook, CarLookPacket's
 // content: a game call, read once a tick per car whoever it goes to, review
@@ -17704,7 +21831,8 @@ bool WorldCreate(GuestScratch& scratch,cw::Entry& e,const float ref[3],uint64_t 
     if(!v || !DescribeCar(v,e,ref,r)) return false;
     auto [pt,fresh]=paints.try_emplace(e.local);
     if(fresh) pt->second=ReadCarLook(scratch,v);
-    if(pt->second.size()<=cw::kMaxPaint) c.paint=pt->second;
+    if(!PaintThere(pt->second)) { if(unpainted_cars.size()<256) unpainted_cars.try_emplace(e.local,0); }   // (told once it is there)
+    else if(pt->second.size()<=cw::kMaxPaint) c.paint=pt->second;
     for(auto& [k,p]:world_reg.Entries()) if(p.Seated() && p.car==e.local && p.Streams() && c.crew.size()<8) c.crew.push_back(p.local);
     c.first.assign(reinterpret_cast<const uint8_t*>(&r),reinterpret_cast<const uint8_t*>(&r)+sizeof(r));
   } else {
@@ -17756,13 +21884,24 @@ void WorldOwnerMap(bool reliable) {
 // the car was made) was the game's default: the user's mod-menu car showed
 // another colour on the other screen. Its look is shared as a player's car's
 // (ShareCarLook: read every 2 s, kMsgCarLook) and members apply it to the copy.
-bool WorldSharesLook(uint32_t handle) { const cw::Entry* e=world_on ? world_reg.Find(handle) : nullptr; return e && e->kind==cw::kKindScriptCar; }
+// 2026-12-23: any car can be told before its paint is there (its model still loading: the look is 6 bytes with no parts),
+// and stayed the colour each game rolled for it (3 of 15 cars). Those are shared too, until half a minute after it is.
+std::unordered_map<uint32_t,uint64_t> unpainted_cars;   // game thread: handle -> its paint seen since (0: not yet)
+bool PaintThere(const std::vector<uint8_t>& look) { return look.size()>6; }
+bool WorldSharesLook(uint32_t handle) { const cw::Entry* e=world_on ? world_reg.Find(handle) : nullptr; return e && (e->kind==cw::kKindScriptCar || unpainted_cars.count(handle)); }
 void WorldShareLooks(GuestScratch& scratch,uint64_t now) {
   static uint64_t next=0;
   if(now<next) return;
   next=now+1000;
   if(std::none_of(world_members.begin(),world_members.end(),[](const cw::Member& m){ return m.in_area; })) return;
   for(auto& [k,e]:world_reg.Entries()) if(e.kind==cw::kKindScriptCar && e.Streams()) if(const uint32_t v=ResolveVehicle(e.local)) ShareCarLook(scratch,v,now);
+  for(auto it=unpainted_cars.begin();it!=unpainted_cars.end();) {
+    const uint32_t v=ResolveVehicle(it->first);
+    if(!v || (it->second && MsSince(now,it->second)>30000)) { it=unpainted_cars.erase(it); continue; }
+    if(!it->second && PaintThere(ReadCarLook(scratch,v))) { it->second=now; ++late_paints; }
+    if(it->second) ShareCarLook(scratch,v,now);
+    ++it;
+  }
 }
 // ---- Sync checker (2.4), host: the truth near each member ----
 // Research notes/coop-2.3/sync_checker.md. Every 3 s per member in its area
@@ -18378,6 +22517,7 @@ struct WorldCopy {
   uint32_t create_time=0, last_time=0;  // owner clock: the create, the newest record taken
   uint64_t queued_at=0, made_at=0, deadline=0, next_paint=0, next_damage=0, next_write=0, next_seat=0, next_exit=0, next_standin=0, next_look=0;
   unsigned tries=0, exits=0;
+  uint64_t stuck_since=0;   // (a car: standing still at its owner's, held off its place here since)
   float pos[3]{}, rows[9]{1,0,0,0,1,0,0,0,1}, vel[3]{}, ang[3]{}, written[3]{};
   uint8_t damage=0, hp=255;
   bool paint_done=false, standin=false, was_driven=false, was_seated=false, held_logged=false, past_logged=false, waiting_counted=false;
@@ -18522,6 +22662,8 @@ void WorldIndex(WorldCopy& c,uint32_t local) {
   if(local) world_local[local]=cw::MakeKey(c.owner,c.id);
 }
 uint32_t WorldPersonId(uint32_t local,bool seated) { const WorldCopy* c=WorldAt(local); return c && !cw::IsCar(c->kind) && (seated || !c->car) ? c->id : 0; }
+// The slot whose pose carries a car copy of the world stream (its owner sends no records for it then), or -1.
+int WorldCarDriver(uint32_t local) { const WorldCopy* c=WorldAt(local); return c && cw::IsCar(c->kind) && c->driven!=coopnet::kNoSlot ? int(c->driven) : -1; }
 uint32_t WorldCarId(uint32_t local) { const WorldCopy* c=WorldAt(local); return c && cw::IsCar(c->kind) ? c->id : 0; }
 uint8_t WorldCopyOwner(uint32_t local) { const WorldCopy* c=WorldAt(local); return c ? c->owner : coopnet::kNoSlot; }
 uint32_t WorldPersonLocal(uint8_t owner,uint32_t id) { const WorldCopy* c=WorldFind(owner,id); return c && !cw::IsCar(c->kind) ? c->local : 0; }
@@ -18607,6 +22749,53 @@ void QueuePersonEvent(const Event& e,uint32_t handle) {
   for(int s=0;s<kSlots;++s) if(s!=world_slot && world_members[s].in_area && (!pe || pe->offer[s].created)) QueueEventTo(e,uint8_t(s));
 }
 
+// Whom a person aims at. The gun arm and the turn of the upper body follow the target the game's AI gives (820D8168, from
+// its +3716 state); a copy's brain is off, so it had none and shot past whoever its owner's person was shooting at (the
+// user, 2026-12-23). The owner tells it on a change and every 2 s; 820D8168 answers with that player or person here.
+bool share_aims=true;   // mod.ini people_aim = 1
+unsigned aims_told=0, aims_answered=0;
+void ShareAims(GuestScratch& scratch,uint64_t now) {
+  static uint64_t next=0;
+  struct Told { uint32_t a1=0, a2=0; uint64_t at=0; };
+  static std::unordered_map<uint32_t,Told> told;
+  if(!share_aims || !OwnsWorld() || now<next) return;
+  next=now+100;
+  if(told.size()>512) told.clear();
+  const uint32_t player=api->read_u32(0x8309ABEC);
+  struct Who { uint32_t handle, obj; };
+  std::vector<Who> who;
+  for(auto& [k,en]:world_reg.Entries()) if(!cw::IsCar(en.kind) && en.Streams()) if(const uint32_t o=ResolveHuman(en.local)) if((api->read_u32(o+216)&0x4000) && api->read_f32(o+1912)>0.0f) who.push_back({en.local,o});
+  for(const Who& w:who) {
+    uint32_t t=0;
+    if(HandWeapon(w.obj)>=0 && !api->read_u32(w.obj+780)) { scratch.ctx.r3.u64=w.obj; if(scratch.Call(0x820D8168)) t=scratch.ctx.r3.u32; }
+    uint32_t a1=0, a2=0;
+    if(t && Readable(t,4252) && api->read_u32(t+72)==1) {
+      if(t==player) a1=2;
+      else if(const int s=AvatarSlotOf(t); s>=0) { a1=3; a2=uint32_t(s); }
+      else if(const PersonNet n=NetOfPerson(api->read_u32(t+68)); n.owner<kSlots) { a1=4|uint32_t(coopworld::TagOrigin(n.tag))<<4; a2=n.handle; }
+    }
+    Told& p=told[w.handle];
+    if(p.a1==a1 && p.a2==a2 && (!a1 || MsSince(now,p.at)<2000)) continue;
+    const PersonNet n=NetOfPerson(w.handle);
+    if(n.owner>=kSlots) continue;
+    p=Told{a1,a2,now};
+    QueuePersonEvent(Event{kEventPedAim,{n.handle,a1|coopworld::ShortBits(n.tag),a2},0},w.handle); ++aims_told;
+  }
+}
+SharedPed* WorldPedOf(uint32_t handle);   // (a copy's, by its handle here)
+WmlGuestFunction original_ai_target=nullptr;
+void AiTargetHook(WmlContext* c,uint8_t* b) {
+  const uint32_t h=uint32_t(api->get_r(c,3));
+  if(share_aims && connected.load() && WorldViews() && Readable(h,4252)) if(const SharedPed* sp=WorldPedOf(api->read_u32(h+68)); sp && sp->aim_told && MonoMs()-sp->aim_told<6000) {
+    uint32_t t=0;
+    if(sp->aim_kind==2) t=AvatarObjOf(sp->aim_from);
+    else if(sp->aim_kind==3) t=int(sp->aim_at)==my_slot.load() ? api->read_u32(0x8309ABEC) : AvatarObjOf(int(sp->aim_at&15));
+    else if(sp->aim_kind==4) t=ResolveHuman(NetPersonLocal(sp->aim_at,coopworld::OriginTag(sp->aim_origin),false,coopnet::kNoSlot));
+    if(t && Readable(t,4252)) { api->set_r(c,3,t); ++aims_answered; return; }
+    api->set_r(c,3,0); return;
+  }
+  original_ai_target(c,b);
+}
 void WorldEye(float out[3]) {
   for(int i=0;i<3;++i) out[i]=api->read_f32(0x827D9778+44+i*4);
   if(!std::isfinite(out[0]) || !std::isfinite(out[1]) || !std::isfinite(out[2])) { out[0]=local_x.load(); out[1]=local_y.load(); out[2]=local_z.load(); }
@@ -18614,9 +22803,9 @@ void WorldEye(float out[3]) {
 float WorldDist(const float* a,const float* b) { const float dx=a[0]-b[0], dy=a[1]-b[1], dz=a[2]-b[2]; return std::sqrt(dx*dx+dy*dy+dz*dz); }
 // The pools (spec 3.6/27).
 unsigned WorldCarCap() { return 32-unsigned(std::min(26,1+std::max(0,player_count.load()-1)+4)); }
-unsigned WorldPeopleCap() { return 56; }
+unsigned WorldPeopleCap() { return 56+ExtraPeople(); }
 int WorldCarRoom() { return 30-int(api->read_u32(0x83710238)); }      // the vehicle pool (count 0x83710238 of 32), 2 spare
-int WorldPeopleRoom() { return 67-int(api->read_u32(0x8309ABAC)); }   // the humans (0x8309ABAC of 75), 8 spare
+int WorldPeopleRoom() { return std::min(67+int(ExtraPeople())-int(api->read_u32(0x8309ABAC)),AnimSlotsFree()-kAnimSlotsKept); }   // the humans (0x8309ABAC of 75), 8 spare; (three players and more) and the animation instances
 // 2.4: the people group's slots the host's people can have here: the live
 // level-0 quota (QuotaAfterRebuild; 2.2-2.3 assumed 11 of 12, while the
 // game's table left level 0 6-8) less its slots held by player bodies and this
@@ -18624,7 +22813,7 @@ int WorldPeopleRoom() { return 67-int(api->read_u32(0x8309ABAC)); }   // the hum
 // person whose model can't fit is declined (the host holds that id back 3-30
 // s) instead of made, waited for 8 s and destroyed after 20 (research
 // shared_model_budget.md 4.3).
-unsigned WorldModelSlots() { return PeopleLevel0() ? std::clamp<uint32_t>(quota_level0_live>model_own0 ? quota_level0_live-model_own0 : 0,4,11) : 11; }   // (people_level0 = 0: asked at the top level, 11 as before)
+unsigned WorldModelSlots() { return PeopleLevel0() ? std::clamp<uint32_t>(quota_level0_live>model_own0 ? quota_level0_live-model_own0 : 0,4,std::max(12u,api->read_u32(0x83E876B0u))-1) : std::max(12u,api->read_u32(0x83E876B0u))-1; }   // (people_level0 = 0: asked at the top level, 11 as before)
 // A person's model is loaded here (the people group's request for it holds its data).
 bool WorldModelLoaded(uint16_t model) { const uint32_t e=FindStreamEntry(model); return e && api->read_u32(e)!=0; }
 // The copies' distinct people models (2.2.17: a stand-in's real model too).
@@ -18940,6 +23129,7 @@ bool WorldAdoptCar(WorldCopy& c,uint64_t now) {
 constexpr float kTwinRadiusM=25.0f;
 struct MissionCarPair { uint32_t own=0, host_id=0; uint64_t lost_since=0; bool retired=false, player=false; };
 std::vector<MissionCarPair> mission_car_pairs;              // member, game thread
+uint32_t MissionCarHostId(uint32_t own) { for(const MissionCarPair& p:mission_car_pairs) if(p.own==own) return p.host_id; return 0; }
 std::unordered_set<uint32_t> mission_cars_let_go;           // member: own ones this player took (not hidden again this mission)
 std::unordered_map<uint32_t,uint64_t> host_mission_car_ids;  // member: the host's id -> when it was last listed
 struct FirstSeen { float pos[3]{}; };
@@ -18991,6 +23181,27 @@ void ShareMissionCars(uint64_t now) {
   }
 }
 bool CarHidden(uint32_t v) { return (api->read_u32(v+120)&0x08000000u)!=0; }   // (82538A90's flag)
+// (issue #92, mission_crew_cars = 1) The people in this game's own copy of a
+// mission car that is hidden for the mission host's are hidden with it (the
+// mission host's car brings its own people as its crew), and shown again when
+// the car is. Hidden ones hurt no one (DamageHook). Handles, with their car.
+std::unordered_map<uint32_t,uint32_t> twin_crew_hidden;   // member, game thread: person -> its car
+void HideTwinCrew(GuestScratch& scratch,uint32_t own,uint32_t v,uint32_t player) {
+  for(uint32_t seat=0;seat<4;++seat) {
+    const uint32_t h=OccupantHandle(v,seat), o=h ? ResolveHuman(h) : 0;
+    if(!o || o==player || AvatarSlotOf(o)>=0 || (api->read_u32(o+120)&0x08000000u) || twin_crew_hidden.size()>=64) continue;
+    SetCharacterHidden(scratch,o,true); twin_crew_hidden[h]=own; ++credit_n.crew_hidden;
+    static unsigned logged=0;
+    if(logged++<20) { char name[46]="?"; ModelName(o,name,sizeof(name)); char line[200]; std::snprintf(line,sizeof(line),"Mission credit: %s (person %08X) in this game's own mission vehicle %08X hidden with it (the mission host's car brings its own)",name,h,own); ProbeLog(line); }
+  }
+}
+void ShowTwinCrew(GuestScratch& scratch,uint32_t own) {   // (own 0: every one)
+  for(auto it=twin_crew_hidden.begin();it!=twin_crew_hidden.end();) {
+    if(own && it->second!=own) { ++it; continue; }
+    if(const uint32_t o=ResolveHuman(it->first)) if(ResolveVehicle(api->read_u32(o+2496))) { SetCharacterHidden(scratch,o,false); ++credit_n.crew_shown; }   // (one on foot by now is the mirror's to hide)
+    it=twin_crew_hidden.erase(it);
+  }
+}
 // Someone shown sits in it (a driver its script put in, not one co-op hid): the car isn't hidden under them.
 bool ShownOccupant(uint32_t v) {
   for(uint32_t seat=0;seat<4;++seat) if(const uint32_t o=ResolveHuman(OccupantHandle(v,seat))) if(!(api->read_u32(o+120)&0x08000000u)) return true;
@@ -19080,11 +23291,295 @@ void SetCarHidden(GuestScratch& scratch,uint32_t handle,bool hide) {
   }
   if(hide) CarUnsolid(scratch,handle);
 }
+// (mission_cars = 1) A mission's car stands in this game a moment before the
+// mission host's arrives and takes its place. A player quick enough got into
+// the own copy, which is then let go: the mission host's car stays empty, its
+// game makes a second one for the player, and the mission never sees anyone in
+// its car (test of 2026-12-23: the car made again every 2 s). So while the
+// mission host streams its cars, no getting in where an own mission car not
+// paired yet is in reach: at most 6 s from the first try, for one that never comes.
+// And the own one is out of sight (and of the collisions) from the start, not
+// only once the mission host's stands here: with both on one spot the game took
+// the mission host's away again for up to 15 s. Shown again after 20 s without
+// one to pair it with.
+std::unordered_map<uint32_t,uint64_t> twin_held, twin_early;   // own mission cars: held for since, hidden ahead of their pair since
+bool TwinPaired(uint32_t own);
+void HideTwinsEarly(GuestScratch& scratch,uint64_t now) {
+  const bool stream=mirror_mission && share_mission_cars && host_mission_cars_stream && MsSince(now,host_mission_cars_at)<=5000 && (world_mode_shared || WorldShown());   // (only where the mission host's cars show)
+  if(stream) for(uint32_t h:own_mission_cars) {
+    const uint32_t v=ResolveVehicle(h);
+    if(!v || CarHidden(v) || twin_early.count(h) || IsSharedCarHandle(h) || mission_cars_let_go.count(h) || TwinPaired(h) || PlayerSitsIn(h) || ShownOccupant(v)) continue;
+    SetCarHidden(scratch,h,true); twin_early[h]=now;
+    static unsigned logged=0;
+    if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"Mission cars: this game's own mission vehicle %08X hidden at once, the mission host's comes in its place",h); ProbeLog(line); }
+  }
+  for(auto it=twin_early.begin();it!=twin_early.end();) {
+    if(!ResolveVehicle(it->first)) { it=twin_early.erase(it); continue; }
+    if(TwinPaired(it->first)) { it->second=0; ++it; continue; }   // (its pair keeps it hidden from here on, and shows it)
+    if(stream && MsSince(now,it->second)<20000) { ++it; continue; }
+    if(it->second) {
+      SetCarHidden(scratch,it->first,false);
+      char line[160]; std::snprintf(line,sizeof(line),"Mission cars: this game's own mission vehicle %08X shown again: %s",it->first,stream ? "none of the mission host's came in its place in 20 s" : "the mission host's cars don't stream any more"); ProbeLog(line);
+      it->second=0;
+    }
+    if(stream) ++it; else it=twin_early.erase(it);   // (0: not hidden ahead a second time in this mission)
+  }
+}
+bool OwnTwinInReach(uint32_t player,uint32_t asked,uint64_t now) {   // (asked: the car, 0 the nearest)
+  if(!mirror_mission || !share_mission_cars || !host_mission_cars_stream || own_mission_cars.empty()) return false;
+  uint32_t nearest=asked;
+  if(!nearest) {
+    float best=8.0f;
+    for(uint32_t i=0;i<4096;++i) {
+      const uint32_t v=api->read_u32(kObjectTable+12+i*16);
+      if(!v || !Readable(v,kVehicleSize) || api->read_u32(v+72)!=5 || (api->read_u32(v+68)&0xffff)!=i) continue;
+      const float dx=api->read_f32(v+20)-api->read_f32(player+20), dy=api->read_f32(v+24)-api->read_f32(player+24), dz=api->read_f32(v+28)-api->read_f32(player+28);
+      if(const float d=std::sqrt(dx*dx+dy*dy+dz*dz)+(CarHidden(v) ? 1.0f : 0.0f); d<best) { best=d; nearest=v; }   // (one that shows, at the same spot, comes first)
+    }
+  }
+  if(!mirror_mission || !share_mission_cars || !host_mission_cars_stream || MsSince(now,host_mission_cars_at)>5000 || !Readable(player,400)) return false;
+  for(uint32_t h:own_mission_cars) {
+    const uint32_t v=ResolveVehicle(h);
+    const auto early=twin_early.find(h);
+    const bool ahead=early!=twin_early.end() && early->second && !TwinPaired(h);
+    if(!v || (CarHidden(v) && !ahead) || IsSharedCarHandle(h) || mission_cars_let_go.count(h)) continue;
+    if(v!=nearest) continue;
+    if(ahead) return true;
+    if(twin_held.size()>64) twin_held.clear();
+    const uint64_t first=twin_held.try_emplace(h,now).first->second;
+    if(MsSince(now,first)<6000) return true;
+  }
+  return false;
+}
+bool TwinPaired(uint32_t own) { return std::any_of(mission_car_pairs.begin(),mission_car_pairs.end(),[&](const MissionCarPair& p){ return p.own==own; }); }
+// The game's explanations ("... Press START to continue", an activity's first one) wait for the button however long it
+// takes, and the mission host's script with them: one player away from the keys and nobody goes on. With other players in
+// the session each page goes on by itself after mod.ini explanation_seconds (0: waits, as alone). 82223610 runs their
+// queue: head *0x82B8BE88, +12 = 3 on screen, and on START 822230B8(head), the next page or the end.
+unsigned explanation_seconds=12;
+void ExplanationTick(GuestScratch& scratch,uint64_t now) {
+  static uint32_t shown=0, page=0; static uint64_t since=0;
+  const uint32_t head=api->read_u32(0x82B8BE88);
+  if(!explanation_seconds || !connected.load() || !Readable(head,32) || api->read_u32(head+12)!=3) { shown=0; return; }
+  if(const uint32_t p=api->read_u32(head+16); head!=shown || p!=page) { shown=head; page=p; since=now; return; }
+  if(MsSince(now,since)<uint64_t(explanation_seconds)*1000) return;
+  since=now;
+  static unsigned logged=0;
+  if(logged++<20) { char line[120]; std::snprintf(line,sizeof(line),"Explanation on screen for %u s: goes on by itself (page %d)",explanation_seconds,int32_t(page)); ProbeLog(line); }
+  scratch.ctx.r3.u64=head; scratch.Call(0x822230B8);
+}
+// A scene takes the player out of the world (+120: 0x04000000 off, 0x20000000 on) and its end puts it back. After a
+// mirrored activity's scene ended by the mission host's, that end never came: this player stayed unseen and couldn't
+// move, for the rest of the session (Insurance Fraud, test of 2026-12-23). Back in after 4 s without a scene.
+void OwnPlayerBackTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
+  static uint64_t since=0;
+  if(!connected.load() || !Readable(player,4252) || CutscenePlaying() || (api->read_u32(player+120)&0x04000000u) || ResolveVehicle(api->read_u32(player+2496)) || !(api->read_f32(player+1912)>0.0f)) { since=0; return; }
+  if(!since) { since=now; return; }
+  if(MsSince(now,since)<4000) return;
+  since=now;
+  const uint32_t before=api->read_u32(player+120);
+  api->write_u32(player+120,before&~0x28000000u);
+  scratch.ctx.r3.u64=player; scratch.ctx.r4.u64=1; scratch.Call(0x823FECE8);
+  static unsigned logged=0;
+  if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"This player was out of the world with no scene on (+120 %08X, +216 %08X): put back, now %08X",before,api->read_u32(player+216),api->read_u32(player+120)); ProbeLog(line); }
+}
+// This player fallen through the ground (moved somewhere the ground wasn't loaded yet): it stood 78 m down for over a
+// minute, until the mission ended (WR02, the Mac, 2026-12-23). Stilwater has nothing under -45 m. Back to the last spot it
+// stood on, or beside another player when that is nearer to where it fell.
+void OwnPlayerSunkTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
+  static float good[3]{}, to[3]{}; static uint64_t next=0, low_since=0, hold_until=0, back_at=0; static bool have=false; static unsigned still=0, times=0;
+  if(!connected.load() || !Readable(player,4252) || CutscenePlaying() || ResolveVehicle(api->read_u32(player+2496)) || !(api->read_f32(player+1912)>0.0f) || !(api->read_u32(player+120)&0x04000000u)) { low_since=0; hold_until=0; still=0; return; }
+  auto put=[&]() {
+    const uint32_t pos=scratch.data()+1300, matrix=scratch.data()+1316, none=scratch.data()+1360;
+    for(unsigned i=0;i<3;++i) { api->write_f32(pos+i*4,to[i]); api->write_f32(none+i*4,0.0f); }
+    api->write_f32(pos+12,0); api->write_f32(none+12,0);
+    for(unsigned i=0;i<9;++i) api->write_f32(matrix+i*4,api->read_f32(player+32+i*4));
+    StopFalling(player);
+    return MoveHuman(scratch,player,pos,matrix,none,true);
+  };
+  // Held at the place it was put back to, in every update: the ground there may take a while yet (put back once, it fell
+  // again every 4 s; and 1.6 m too low it would have been under the ground when that came).
+  if(now<hold_until) {
+    const float dx=to[0]-api->read_f32(player+20), dz=to[2]-api->read_f32(player+28);
+    if(dx*dx+dz*dz>3.0f*3.0f) hold_until=0;   // (moved by something else, or walking: there is ground)
+    else if(api->read_f32(player+24)<to[1]-0.8f) put();
+    return;
+  }
+  if(now<next) return;
+  next=now+500;
+  const float y=api->read_f32(player+24);
+  if(y>-30.0f) {
+    static float last[3]{};
+    low_since=0;
+    float m=0; for(int i=0;i<3;++i) { const float d=api->read_f32(player+20+i*4)-last[i]; m+=i==1 ? d*d*100.0f : 0.0f; last[i]=api->read_f32(player+20+i*4); }
+    still=m<0.25f && api->read_u32(player+516)<=1 ? still+1 : 0;   // (its height the same for 2.5 s: it stands on something)
+    if(still>=5) { std::memcpy(good,last,sizeof(good)); have=true; if(MsSince(now,back_at)>20000) times=0; }
+    return;
+  }
+  still=0;
+  if(y>-45.0f) return;
+  if(!low_since) { low_since=now; return; }
+  if(MsSince(now,low_since)<1000) return;
+  low_since=0;
+  // Beside another player who stands within 300 m (its height is right), else to where this one stood last.
+  const char* where=nullptr; float best=300.0f*300.0f;
+  for(int s=0;s<kSlots;++s) if(PlayerPose q; s!=my_slot.load() && RemotePoseOf(s,q) && q.pos[1]>-30.0f && q.vehicle<0) {
+    const float dx=q.pos[0]-api->read_f32(player+20), dz=q.pos[2]-api->read_f32(player+28);
+    if(dx*dx+dz*dz<best) { best=dx*dx+dz*dz; for(int i=0;i<3;++i) to[i]=q.pos[i]+(i==0 ? 1.0f : i==1 ? 0.4f : 0.0f); where="beside another player"; }
+  }
+  if((!where || times>=3) && have) { std::memcpy(to,good,sizeof(to)); to[1]+=0.3f; where="to where it stood last"; }   // (the third time still nothing to stand on: away from there)
+  if(!where) return;
+  const bool ok=put();
+  hold_until=now+std::min<uint64_t>(15000,3000ull<<std::min(times,3u)); back_at=now; ++times;
+  static unsigned logged=0;
+  if(logged++<20) { char line[220]; std::snprintf(line,sizeof(line),"This player had fallen under the city (%.0f m): %s %s (%.0f %.1f %.0f), held there up to %u s until there is ground",y,ok ? "back" : "not moved",where,to[0],to[1],to[2],unsigned((hold_until-now)/1000)); ProbeLog(line); }
+}
+// A seat stays booked for a player's character taken out of it, and is refused to everybody (14 s, test of 2026-12-23).
+void SeatUnbook(uint32_t car,uint32_t seat) {
+  const uint32_t handle=api->read_u32(car+68);
+  for(uint32_t o : {52316u,52320u}) {
+    const uint32_t s=car+seat*108+o, booked=api->read_u32(s);
+    if(!booked || !IsAvatarHandle(booked)) continue;
+    const uint32_t a=ResolveHuman(booked);
+    if(!a || api->read_u32(a+2496)!=handle) api->write_u32(s,0);
+  }
+}
+// This game's own player straight into a passenger seat, as a mission's script asks for it: the request's last flag off (on,
+// as SeatInVehicle has it, the seat is refused while anybody holds the wheel), and out of the car first when in it.
+bool SeatOwnPlayer(GuestScratch& scratch,uint32_t player,uint32_t car,uint32_t seat) {
+  static const uint8_t direct[12]={1,0,0,1,0,0,1,1,0,0,0,0};
+  const uint32_t r=scratch.data()+1800, handle=api->read_u32(car+68);
+  ++replicated_depth;
+  if(api->read_u32(player+2496)) LeaveCarNow(scratch,player);
+  api->write_u32(r,player); api->write_u32(r+4,car); api->write_u32(r+8,3); api->write_u32(r+12,seat);
+  for(unsigned i=0;i<12;++i) api->write_u8(r+16+i,direct[i]);
+  scratch.ctx.r3.u64=r;
+  const bool ok=scratch.Call(0x8257B2C0) && api->read_u32(player+2496)==handle;
+  --replicated_depth;
+  return ok;
+}
+// Demolition Derby gives a car to the mission host's player only: the others stood in the arena on foot. Each gets one of
+// its own, of the mission host's model, beside where this player stands, once the mission host sits in its car.
+void DerbyTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
+  static uint32_t given_for=0; static uint64_t next=0; static unsigned tries=0;
+  if(!mission_anyone || !mirror_mission || !MissionNamed("derby")) { given_for=0; tries=0; return; }
+  if(given_for || now<next || !Readable(player,4252) || CutscenePlaying()) return;
+  next=now+1000;
+  if(ResolveVehicle(api->read_u32(player+2496))) { given_for=1; return; }
+  PlayerPose q; const int h=MissionHost(), me=my_slot.load();
+  if(h<0 || h>=kSlots || !RemotePoseOf(h,q) || q.vehicle<0 || !(q.flags&0x10) || q.seat!=0 || !(api->read_u32(player+120)&0x04000000u)) return;
+  const float dx=api->read_f32(player+20)-q.vpos[0], dz=api->read_f32(player+28)-q.vpos[2];
+  if(dx*dx+dz*dz>200.0f*200.0f) return;   // (brought to the arena first)
+  // Beside the mission host's car, 5 m a slot along its right row, the way it faces.
+  const float side=(me&1 ? 1.0f : -1.0f)*5.0f*float((me+1)/2);
+  float at[3]; for(int i=0;i<3;++i) at[i]=q.vpos[i]+q.vrows[i]*side+(i==1 ? 0.3f : 0.0f);
+  const uint32_t made=CreateVehicle(scratch,q.vehicle,at,q.vrows), car=ResolveVehicle(made);
+  if(car) personal_cars[made]=now;
+  const bool ok=car && SeatOwnPlayer(scratch,player,car,0);
+  char line[160]; std::snprintf(line,sizeof(line),"Derby: a car of this player's own (type %d, %08X), %s",q.vehicle,made,ok ? "at its wheel" : car ? "not seated" : "not made"); ProbeLog(line);
+  if(ok || ++tries>=5) given_for=1;
+}
+// (shared_seat_since) Into the mission host's car, in the mission host's seat, once both are here; given up after a minute.
+// 82538B90 / 823FECE8 put nothing into the world while a cutscene runs (0x8370D991) but the scene's own cars, and its end
+// puts back only what it took out: a copy made meanwhile stayed out of the world for good. LC04's truck stood unseen
+// beside the joiners, the mission host in it (test of 2026-12-23). In once the scene is over for a second and a half.
+unsigned cars_brought_in=0;
+uint32_t shared_left_car=0; uint64_t shared_left_at=0;   // the shared seat's car this player was last out of, when
+void CarsBackTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
+  static uint64_t next=0, scene_at=0;
+  if(CutscenePlaying() || api->read_u8(0x8370D991)) scene_at=now;
+  if(now<next || !connected.load() || !Readable(player,400) || MsSince(now,scene_at)<1500) return;
+  next=now+500;
+  auto look=[&](uint32_t handle,const char* what) {
+    const uint32_t v=ResolveVehicle(handle);
+    if(!v || (api->read_u32(v+120)&0x0C000000u)) return;   // (in it, or hidden on purpose)
+    const float dx=api->read_f32(v+20)-api->read_f32(player+20), dy=api->read_f32(v+24)-api->read_f32(player+24), dz=api->read_f32(v+28)-api->read_f32(player+28);
+    if(!(dx*dx+dy*dy+dz*dz<100.0f*100.0f)) return;
+    const uint32_t before=api->read_u32(v+120);
+    ++replicated_depth; scratch.ctx.r3.u64=handle; scratch.ctx.r4.u64=1; scratch.Call(0x82538B90); --replicated_depth;
+    ++cars_brought_in;
+    if(handle==shared_left_car && MsSince(now,shared_left_at)<8000 && mirror_mission && MissionActive() && !api->read_u32(player+2496)) {   // (put out with it, not got out: in again)
+      shared_left_car=0; shared_seat_since=now; shared_seat_next=now+300;
+      ProbeLog("Mission: this player was put out as the car left the world: into it again");
+    }
+    static unsigned logged=0;
+    if(logged++<30) { char line[180]; std::snprintf(line,sizeof(line),"Car %08X (%s) wasn't in the world here with no scene on (+120 %08X): brought in, now %08X (%u so far)",handle,what,before,api->read_u32(v+120),cars_brought_in); ProbeLog(line); }
+  };
+  if(const uint32_t mine=api->read_u32(player+2496)) look(mine,"this player's own");
+  for(const Remote& r:remotes) if(r.avatar) {   // (other players' characters, made or taken out meanwhile)
+    const uint32_t o=ResolveHuman(r.avatar);
+    if(!o || !(api->read_u32(o+216)&0x4000) || (api->read_u32(o+120)&0x0C000000u) || ResolveVehicle(api->read_u32(o+2496))) continue;
+    const float dx=api->read_f32(o+20)-api->read_f32(player+20), dz=api->read_f32(o+28)-api->read_f32(player+28);
+    if(!(dx*dx+dz*dz<100.0f*100.0f)) continue;
+    const uint32_t before=api->read_u32(o+120);
+    ++replicated_depth; scratch.ctx.r3.u64=o; scratch.ctx.r4.u64=1; scratch.Call(0x823FECE8); --replicated_depth;
+    static unsigned logged=0;
+    if(logged++<20) { char line[180]; std::snprintf(line,sizeof(line),"%s's character %08X wasn't in the world here with no scene on (+120 %08X): brought in, now %08X",r.tag,r.avatar,before,api->read_u32(o+120)); ProbeLog(line); }
+  }
+  std::vector<uint32_t> cars;
+  for(auto& [k,c]:world_copies) if(cw::IsCar(c.kind) && c.state==kCopyMade && c.local) cars.push_back(c.local);
+  for(uint32_t h:cars) look(h,"a copy");
+  cars.clear();
+  for(auto& [k,c]:car_copies) if(c.local) cars.push_back(c.local);
+  for(uint32_t h:cars) look(h,"a player's");
+}
+void SharedSeatTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
+  // The activity's script switches the controls off (0x827D7B30 = 0) while it seats its player. One who came out of the van
+  // stood in the street without them for minutes (2026-12-24): on foot, no scene, for 4 s: on again.
+  {
+    static uint64_t off_since=0;
+    const uint32_t act=api->read_u32(0x82B23B2C), st=Readable(act,48) ? api->read_u32(act+12) : 0;
+    const uint32_t type=Readable(st,8) ? api->read_u32(st) : 0;
+    const bool stuck=mirror_mission && MissionActive() && (type==kTrafficking || type==kEscort) && Readable(player,4252) && !api->read_u32(player+2496) && !CutscenePlaying() &&
+      !api->read_u8(0x8370D991) && !api->read_u32(0x827D7B30);
+    if(!stuck) off_since=0; else if(!off_since) off_since=now;
+    if(off_since && MsSince(now,off_since)>4000) {
+      off_since=0; scratch.Call(0x824D92F0);
+      ProbeLog("Mission: this player stood on foot with the controls off for 4 s: on again");
+    }
+  }
+  if(shared_ride_car && MsSince(now,shared_ride_at)>5000 && (!MissionActive() || !Readable(player,4252) || api->read_u32(player+2496)!=shared_ride_car)) {
+    shared_left_car=shared_ride_car; shared_left_at=now; shared_ride_car=0;
+    // Out without having asked, standing, the mission still on: into it again (four times a minute at most).
+    static uint64_t from=0; static unsigned times=0;
+    if(MsSince(now,from)>60000) { from=now; times=0; }
+    if(mirror_mission && MissionActive() && Readable(player,4252) && !api->read_u32(player+2496) && MsSince(now,own_exit_asked)>5000 && times<4) {
+      ++times; shared_left_car=0; shared_seat_since=now; shared_seat_next=now+700;
+      ProbeLog("Mission: this player came out of the mission host's car without asking: into it again");
+    }
+  }
+  if(!shared_seat_since) return;
+  if(!mirror_mission || !MissionActive() || MsSince(now,shared_seat_since)>60000) {
+    if(MissionActive()) ProbeLog("Mission: the mission host's car didn't come within a minute: this player stays on foot");
+    shared_seat_since=0; return;
+  }
+  if(now<shared_seat_next || !Readable(player,4252)) return;
+  shared_seat_next=now+500;
+  if(PersonDead(player) || api->read_u32(player+516)==8 || CutscenePlaying()) return;   // (dead, lying or in a scene: later)
+  PlayerPose q; const int h=MissionHost();
+  if(h<0 || h>=kSlots || !RemotePoseOf(h,q) || q.vehicle<0 || !(q.flags&0x10) || q.seat<1) return;
+  // Left behind (the van isn't even known here then): brought beside the mission host first (UpdateMissionFollow).
+  const float hx=q.vpos[0]-api->read_f32(player+20), hz=q.vpos[2]-api->read_f32(player+28);
+  if(hx*hx+hz*hz>100.0f*100.0f && MsSince(now,shared_seat_since)>1500 && !api->read_u32(player+2496)) ride_catch_up=true;
+  const uint32_t target=FindCar(q.vowner,q.vid);
+  if(!target) return;
+  const float dx=api->read_f32(target+20)-api->read_f32(player+20), dz=api->read_f32(target+28)-api->read_f32(player+28);
+  if(dx*dx+dz*dz>120.0f*120.0f || !(api->read_u32(target+120)&0x04000000u)) return;   // (brought beside the mission host first; the car in the world)
+  const uint32_t handle=api->read_u32(target+68);
+  if(const uint32_t in=api->read_u32(player+2496); in && in!=handle && MsSince(now,shared_seat_since)>5000) { shared_seat_since=0; return; }   // (got into another car meanwhile: left alone)
+  if(const uint32_t occ=SeatedIn(handle,q.seat)) if(IsAvatarHandle(occ)) { ++replicated_depth; LeaveCarNow(scratch,ResolveHuman(occ)); --replicated_depth; }
+  SeatUnbook(target,q.seat);
+  const bool ok=SeatOwnPlayer(scratch,player,target,q.seat);
+  static unsigned logged=0;
+  if(ok || logged++<10) { char line[140]; std::snprintf(line,sizeof(line),"Mission: %s in the mission host's car %08X, seat %u",ok ? "this player sits" : "not yet",handle,q.seat); ProbeLog(line); }
+  if(ok) { shared_seat_since=0; shared_ride_car=handle; shared_ride_at=now; }
+  else if(logged<=3) LogSeatRefusal("This player",player,target,q.seat);
+}
 // Member, every update (connected, not hosting).
 void UpdateMissionCars(GuestScratch& scratch,uint32_t player,uint64_t now) {
   if(!share_missions) return;
   static uint64_t next_ack=0, next_scan=0, next_log=0, next_solid=0;
-  if(share_mission_cars && now>=next_ack) { next_ack=now+2000; if(MissionHost()<kSlots) QueueEventTo(Event{kEventMissionCarsOn,{1},0},MissionHost()); }
+  if((share_mission_cars || share_player_mission_cars) && now>=next_ack) { next_ack=now+2000; if(MissionHost()<kSlots) QueueEventTo(Event{kEventMissionCarsOn,{1},0},MissionHost()); }
   for(auto it=host_mission_car_ids.begin();it!=host_mission_car_ids.end();) it=now-it->second>2500 ? host_mission_car_ids.erase(it) : std::next(it);
   if(!MissionActive()) own_mission_cars.clear();
   if(mirror_mission && now>=next_scan) {   // (the mission groups' vehicle records: cars made before this game's hook saw them)
@@ -19099,6 +23594,7 @@ void UpdateMissionCars(GuestScratch& scratch,uint32_t player,uint64_t now) {
     }
     for(auto it=own_mission_cars.begin();it!=own_mission_cars.end();) it=ResolveVehicle(*it) ? std::next(it) : own_mission_cars.erase(it);
   }
+  if(mirror_mission) for(const auto& [h,at]:twin_early) if(at) CarUnsolid(scratch,h);   // (hidden ahead before it had a body: out of the collisions in the update it gets one, or it pushes the mission host's, made on the same spot, into the road)
   if(now>=next_solid) {   // (3.0, hidden_cars_ghost = 1:this game's own mission vehicles its mirrored script keeps hidden, and the ones hidden here for the host's)
     next_solid=now+1000;
     if(mirror_mission) { for(uint32_t h:own_mission_cars) CarUnsolid(scratch,h); for(const MissionCarPair& p:mission_car_pairs) CarUnsolid(scratch,p.own); }
@@ -19123,14 +23619,17 @@ void UpdateMissionCars(GuestScratch& scratch,uint32_t player,uint64_t now) {
     if(!mission_car_pairs.empty()) {
       unsigned n=0;
       for(const MissionCarPair& p:mission_car_pairs) if(ResolveVehicle(p.own)) { SetCarHidden(scratch,p.own,false); ++n; }
+      ShowTwinCrew(scratch,0);
       mission_cars_n.shown+=n;
       char line[160]; std::snprintf(line,sizeof(line),"Mission cars: %u of this game's own mission vehicles shown again (%s)",n,mirror_mission ? "the host's list stopped" : "the host's mission is over here");
       ProbeLog(line);
       mission_car_pairs.clear();
     }
     mission_cars_let_go.clear();
+    HideTwinsEarly(scratch,now);   // (the ones hidden ahead shown again)
     return;
   }
+  HideTwinsEarly(scratch,now);
   const uint32_t own_car=Readable(player,4252) ? api->read_u32(player+2496) : 0;
   static uint64_t scene_until=0;   // (a cutscene and 1 s after: the mirror shows this game's hidden mission characters for it)
   if(CutscenePlaying()) scene_until=now+1000;
@@ -19139,8 +23638,9 @@ void UpdateMissionCars(GuestScratch& scratch,uint32_t player,uint64_t now) {
     MissionCarPair& p=*it;
     const uint32_t v=ResolveVehicle(p.own);
     if(!v) { it=mission_car_pairs.erase(it); continue; }   // (its script removed it)
+    if(share_crew_mission_cars && !scene && p.own!=own_car && !PlayerSitsIn(p.own)) HideTwinCrew(scratch,p.own,v,player);   // (issue #92: its people stay hidden with it, also after a cutscene showed them)
     if(p.own==own_car || PlayerSitsIn(p.own) || (!scene && ShownOccupant(v))) {   // (PlayerGettingIn not asked: its enter hold answers for every car)
-      SetCarHidden(scratch,p.own,false); mission_cars_let_go.insert(p.own); ++mission_cars_n.let_go;
+      SetCarHidden(scratch,p.own,false); ShowTwinCrew(scratch,p.own); mission_cars_let_go.insert(p.own); ++mission_cars_n.let_go;
       ProbeLog("Mission cars: this game's own mission vehicle is used here (a player, or a driver shown): shown again and let go");
       it=mission_car_pairs.erase(it); continue;
     }
@@ -19152,7 +23652,7 @@ void UpdateMissionCars(GuestScratch& scratch,uint32_t player,uint64_t now) {
       const bool shown=FindCar(MissionHost(),p.host_id)!=0;   // (3.0: a world copy, or a car copy a pose made / one let go into car_copies)
       if(shown || p.player) p.lost_since=0;   // (3.0: a player's car's twin stays hidden while it is listed)
       else if(!p.lost_since) p.lost_since=now;
-      else if(now-p.lost_since>3000) { SetCarHidden(scratch,p.own,false); ++mission_cars_n.shown; it=mission_car_pairs.erase(it); continue; }
+      else if(now-p.lost_since>3000) { SetCarHidden(scratch,p.own,false); ShowTwinCrew(scratch,p.own); ++mission_cars_n.shown; it=mission_car_pairs.erase(it); continue; }
     }
     if(!CarHidden(v)) { SetCarHidden(scratch,p.own,true); ++mission_cars_n.rehidden; }   // (its script showed it again)
     ++it;
@@ -19173,7 +23673,8 @@ void UpdateMissionCars(GuestScratch& scratch,uint32_t player,uint64_t now) {
       if(h==own_car || mission_cars_let_go.count(h) || IsSharedCarHandle(h) || PlayerSitsIn(h)) continue;
       if(std::any_of(mission_car_pairs.begin(),mission_car_pairs.end(),[&](const MissionCarPair& p){ return p.own==h; })) continue;
       const uint32_t v=ResolveVehicle(h);
-      if(!v || CarHidden(v) || ShownOccupant(v)) continue;   // (one its script hid stays its script's; one with a shown driver stays)
+      const auto early=twin_early.find(h);
+      if(!v || (CarHidden(v) && !(early!=twin_early.end() && early->second)) || (ShownOccupant(v) && !share_crew_mission_cars)) continue;   // (one its script hid stays its script's; one with a shown driver stays, unless its people are hidden with it: mission_crew_cars)
       cw::TwinCand t; t.model=VehicleType(v); for(int i=0;i<3;++i) t.pos[i]=api->read_f32(v+20+i*4);
       handles.push_back(h); cands.push_back(t);
     }
@@ -19181,6 +23682,7 @@ void UpdateMissionCars(GuestScratch& scratch,uint32_t player,uint64_t now) {
     const int pick=cw::PickTwin(cands.data(),cands.size(),model,here,at_first,player_list ? kTwinRadiusM : 0.0f,&apart);   // (3.0: a player's car's twin is where the host's car stood)
     if(pick<0) continue;
     const uint32_t best=handles[size_t(pick)];
+    if(share_crew_mission_cars) if(const uint32_t bv=ResolveVehicle(best)) HideTwinCrew(scratch,best,bv,player);   // (issue #92)
     SetCarHidden(scratch,best,true);
     mission_car_pairs.push_back({best,id,0,false,player_list}); ++mission_cars_n.hidden;
     static unsigned logged=0;
@@ -19199,6 +23701,9 @@ void MissionCarsEnd(GuestScratch& scratch) {
     ProbeLog(line);
     mission_car_pairs.clear();
   }
+  ShowTwinCrew(scratch,0);
+  for(const auto& [h,at]:twin_early) if(at && ResolveVehicle(h)) SetCarHidden(scratch,h,false);
+  twin_early.clear(); twin_held.clear();
   mission_cars_let_go.clear(); host_mission_car_ids.clear(); host_mission_car_first.clear(); own_mission_cars.clear();
   host_mission_cars_at=0; host_mission_cars_stream=false; host_mission_cars_player=false;
   mission_cars_ack={}; mission_cars_streaming=false;
@@ -19281,6 +23786,26 @@ void WorldOnCreate(GuestScratch& scratch,const WorldIn& m,uint64_t now) {
   }
   if(car && WorldAdoptCar(cp,now)) return;
   world_queue.push_back(key);
+}
+// (Three players and more) Few animation instances left here: the farthest
+// people on foot go, two each 100 ms, before a mission's people find none.
+void WorldTrimPeople(GuestScratch& scratch,uint64_t now) {
+  static uint64_t next=0;
+  if(now<next || AnimSlotsFree()>=kAnimSlotsKept) return;
+  next=now+100;
+  float eye[3]; WorldEye(eye);
+  for(int n=0;n<2;++n) {
+    WorldCopy* farthest=nullptr; float d_far=15.0f;
+    for(auto& [k,o]:world_copies) {
+      if(cw::IsCar(o.kind) || o.state==kCopyFading || o.car || o.kind==cw::kKindMissionPerson) continue;
+      if(const float d=WorldDist(o.pos,eye);d>d_far) { d_far=d; farthest=&o; }
+    }
+    if(!farthest) return;
+    WorldDecline(cw::MakeKey(farthest->owner,farthest->id),farthest->kind,kDeclineRoom,farthest->pos,now);
+    WorldFade(scratch,*farthest,100,now); ++people_trimmed;
+    static unsigned logged=0;
+    if(logged++<20) { char line[140]; std::snprintf(line,sizeof(line),"Only %d animation instances free here: a passer-by %.0f m away goes (%u so far)",AnimSlotsFree(),d_far,people_trimmed); ProbeLog(line); }
+  }
 }
 void WorldOnRemove(GuestScratch& scratch,const WorldIn& m,uint64_t now) {
   cw::RemoveRec r;
@@ -19480,7 +24005,19 @@ void WorldSteerCar(GuestScratch& scratch,WorldCopy& c,uint32_t v,uint64_t now) {
     return;
   }
   const float snap=8.0f+speed*0.35f;
-  if(dist2>snap*snap || align<2.0f) {
+  // Standing still at its owner's and yet well off its place here: something
+  // holds it (pushed into the road by another car made on the same spot, it was
+  // steered against the road's underside for good, and fell through the city
+  // with the player who got in). Steering gets 0.6 s, then it is placed.
+  const bool off=speed<0.3f && dist2>0.6f*0.6f;
+  if(!off) c.stuck_since=0; else if(!c.stuck_since) c.stuck_since=now;
+  const bool stuck=off && now-c.stuck_since>600;
+  if(stuck) {
+    c.stuck_since=now;
+    static unsigned logged=0;
+    if(logged++<20) { char line[180]; std::snprintf(line,sizeof(line),"World: car %08X (copy %08X) stands still at its owner's but was held %.1f m off here (%.1f m in height): placed",c.id,c.local,std::sqrt(dist2),-e[1]); ProbeLog(line); }
+  }
+  if(stuck || dist2>snap*snap || align<2.0f) {
     const uint32_t data=scratch.data(), pos=data+1300, matrix=data+1316;
     for(unsigned i=0;i<3;++i) api->write_f32(pos+i*4,path_pos[i]);
     api->write_f32(pos+12,0);
@@ -19768,6 +24305,13 @@ void CopyDespawnHook(WmlContext* c,uint8_t* b) {
 }
 // Returns false when the copy is lost here (to be reported).
 bool WorldPlayerSitsIn(uint32_t car);   // (below, 2.4)
+SharedPed* WorldPedOf(uint32_t handle) { WorldCopy* w=const_cast<WorldCopy*>(WorldAt(handle)); return w && !cw::IsCar(w->kind) && w->state==kCopyMade ? &w->ped : nullptr; }
+// The speed a person falls with: its controller's body (+476, +8), +16 on. 8243E948 leaves it, so one put back fell on
+// with the speed it had, further each time.
+void StopFalling(uint32_t obj) {
+  const uint32_t control=api->read_u32(obj+476), body=Readable(control,12) ? api->read_u32(control+8) : 0;
+  if(Readable(body,32)) for(unsigned i=0;i<3;++i) api->write_f32(body+16+i*4,0.0f);
+}
 bool WorldApplyPerson(GuestScratch& scratch,WorldCopy& c,uint32_t obj,uint32_t player,uint64_t now,bool full) {
   SharedPed& sp=c.ped;
   // 3.0 (puppets = 1): its brain off for this update or not (PuppetBrainHook reads it in the game's next).
@@ -19877,6 +24421,7 @@ bool WorldApplyPerson(GuestScratch& scratch,WorldCopy& c,uint32_t obj,uint32_t p
   const bool hide=(sp.flags&cw::kPedHidden) || CutscenePlaying() || (!sp.look_applied && now-sp.ready_since<3000);
   SetCharacterHidden(scratch,obj,hide);
   MakePassive(obj,!(sp.flags&cw::kPedMission));
+  UnstickFall(scratch,sp,obj,now);
   WorldBurn(scratch,c,obj,now);   // (Package C: the host's person's burning; never in a car, 8245E3A0's own refusal)
   const uint32_t in_car=api->read_u32(obj+2496);
   if(c.car) {
@@ -20002,6 +24547,55 @@ bool WorldApplyPerson(GuestScratch& scratch,WorldCopy& c,uint32_t obj,uint32_t p
     ++peds_anims_cleared;
   }
   if(CutscenePlaying() || !sp.follow.count) return true;
+  // Under its path by over 2 m on two looks 250 ms apart: through the ground here. Back up, with the shape and the
+  // collisions a standing person has (8227B6A8 (controller, 0, 1), 8244BFA8 (human, 1)).
+  // One getting up (8/16, or 8/17: moved to a free spot first) stayed in it for good that way, 242 m down (the hour of
+  // 2026-12-23, 1 of 95 people): out of it by hand. Not one in its ragdoll (8/15).
+  const bool limp=api->read_u32(obj+516)==8 && api->read_u32(obj+520)==15;
+  if(limp) { sp.sunk=0; sp.held_up_until=0; }
+  else if(now<sp.held_up_until) {
+    // Put back and nothing to stand on there: 18 people of LC04 waited in a building that wasn't loaded here yet, and
+    // sank again and again. Held at its place, a longer while each time.
+    float pp[3], rr[9], vv[3];
+    sp.follow.Sample(uint32_t(int64_t(now)-sp.follow.offset-sp.follow.delay),pp,rr,vv);
+    if(pp[1]-api->read_f32(obj+24)>0.2f) {
+      const uint32_t pos=scratch.data()+1300, matrix=scratch.data()+1316, still=scratch.data()+1360;
+      for(unsigned i=0;i<3;++i) { api->write_f32(pos+i*4,pp[i]); api->write_f32(still+i*4,0.0f); }
+      api->write_f32(pos+12,0); api->write_f32(still+12,0);
+      for(unsigned i=0;i<9;++i) api->write_f32(matrix+i*4,rr[i]);
+      StopFalling(obj);
+      MoveHuman(scratch,obj,pos,matrix,still,false);
+    }
+  } else if(now>=sp.next_sunk) {
+    sp.next_sunk=now+250;
+    float pp[3], rr[9], vv[3];
+    sp.follow.Sample(uint32_t(int64_t(now)-sp.follow.offset-sp.follow.delay),pp,rr,vv);
+    const float gx=pp[0]-api->read_f32(obj+20), gz=pp[2]-api->read_f32(obj+28), under=pp[1]-api->read_f32(obj+24);
+    const uint32_t me=api->read_u32(0x8309ABEC);   // (only near this player: where nobody is the ground isn't there, and nobody sees it)
+    const float mx=Readable(me,40) ? pp[0]-api->read_f32(me+20) : 1e6f, mz=Readable(me,40) ? pp[2]-api->read_f32(me+28) : 1e6f;
+    if(!(under>2.0f && gx*gx+gz*gz<30.0f*30.0f && std::fabs(vv[1])<1.0f && mx*mx+mz*mz<200.0f*200.0f)) sp.sunk=0;   // (not one thrown up in the air there)
+    else if(++sp.sunk>=2) {
+      sp.sunk=0; ++people_sunk;
+      const uint32_t pos=scratch.data()+1300, matrix=scratch.data()+1316, still=scratch.data()+1360, control=api->read_u32(obj+476);
+      for(unsigned i=0;i<4;++i) api->write_f32(still+i*4,0.0f);
+      sp.held_up_until=now+std::min<uint64_t>(8000,500ull<<std::min(sp.sunk_times,4u)); if(sp.sunk_times<8) ++sp.sunk_times;
+      for(unsigned i=0;i<3;++i) api->write_f32(pos+i*4,pp[i]+(i==1 ? 0.1f : 0.0f));
+      api->write_f32(pos+12,0);
+      for(unsigned i=0;i<9;++i) api->write_f32(matrix+i*4,rr[i]);
+      const uint32_t was=api->read_u32(obj+516), part=api->read_u32(obj+520);
+      if(was==8) {
+        if(const int32_t slot=int32_t(api->read_u32(obj+784)); api->read_u32(obj+780) && slot>=0 && slot<12) { scratch.ctx.r3.u64=obj; scratch.ctx.r4.u64=0; ++replicated_depth; scratch.Call(0x82449EB8); --replicated_depth; }   // (its ragdoll let go)
+        api->write_u32(obj+516,0); api->write_u32(obj+520,0); sp.lying_since=0;
+      }
+      if(Readable(control,72)) { scratch.ctx.r3.u64=control; scratch.ctx.r4.u64=0; scratch.ctx.r5.u64=1; scratch.Call(0x8227B6A8); }
+      scratch.ctx.r3.u64=obj; scratch.ctx.r4.u64=1; scratch.Call(0x8244BFA8);
+      StopFalling(obj);
+      MoveHuman(scratch,obj,pos,matrix,still,true);
+      static unsigned logged=0;
+      if(logged++<40) { char line[260]; std::snprintf(line,sizeof(line),"World copy %08X was %.1f m under its place (state %u/%u): put back up (%u so far; place %.0f %.1f %.0f, going %.1f up, here at %.1f, +120 %08X)",c.id,under,was,part,people_sunk,pp[0],pp[1],pp[2],vv[1],pp[1]-under,api->read_u32(obj+120)); ProbeLog(line); }
+      return true;
+    }
+  }
   // 2.4 (F5): lying or getting up here (+780 its ragdoll, state 8): the game's
   // ragdoll and get-up own it (Drive teleported a ragdolling body onto the
   // path once the 3 s knockdown hold ran out), held 300 ms past it; at most
@@ -20164,6 +24758,17 @@ void SmoothWorldPeople(uint64_t now) {
     }
     for(unsigned i=0;i<3;++i) api->write_f32(obj+20+i*4,pos[i]);
     if(!c.held) for(unsigned i=0;i<9;++i) api->write_f32(obj+32+i*4,rows[i]);
+    else if(sp.aim_kind && sp.aim_told && now-sp.aim_told<6000) {
+      // Held, but aiming at somebody: the standing turn leaves up to 15 degrees, and the gun pointed past the player by as
+      // much (police, test of 2026-12-23). Turned to its owner's facing, 3 degrees a frame at most.
+      const float have=std::atan2(api->read_f32(obj+56),api->read_f32(obj+64)), want=std::atan2(rows[6],rows[8]);
+      const float off=std::remainder(want-have,6.2831853f);
+      if(std::fabs(off)>0.005f && std::fabs(off)<1.6f) {
+        const float yaw=have+std::clamp(off,-0.052f,0.052f), s=std::sin(yaw), k=std::cos(yaw);
+        const float turned[9]={k,0,-s,0,1,0,s,0,k};
+        for(unsigned i=0;i<9;++i) api->write_f32(obj+32+i*4,turned[i]);
+      }
+    }
   }
 }
 // 2.4: 824793C0(human, ...) is the corpse clean-up, run each frame for each
@@ -20972,6 +25577,7 @@ void WorldMemberReset() {
   for(auto it=world_copies.begin();it!=world_copies.end();) it=it->second.state==kCopyQueued ? world_copies.erase(it) : std::next(it);   // (never made: nothing to fade)
 }
 // Game thread, every update on a client (and after the session while copies are left).
+void WorldTrimPeople(GuestScratch& scratch,uint64_t now);
 void WorldMemberTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
   const bool live=connected.load() && running.load() && WorldViews() && my_slot.load()<kSlots;
   if(live && !world_member_live) WorldMemberReset();
@@ -20979,6 +25585,7 @@ void WorldMemberTick(GuestScratch& scratch,uint32_t player,uint64_t now) {
   std::vector<WorldIn> in;
   { std::lock_guard lock(world_mutex); in.swap(world_in); }
   if(!live) in.clear();
+  if(live) WorldTrimPeople(scratch,now);
   if(!in.empty()) {
   PERF_SECTION("world apply: messages");
   for(const WorldIn& m:in) {
@@ -21269,6 +25876,7 @@ void BodyLog(uint64_t now,double secs) {
                 n.bad_people,n.taken_people,n.bad_cars,n.taken_cars,n.players,n.updates ? double(n.active)/n.updates : 0.0,n.strays,n.repairs,player_activations_refused,n.seen_update,n.guard_update,n.seen_shape,n.guard_shape,n.seen_remove,n.guard_remove,n.guard_add,n.guard_walk,layer_guard_skips,
                 n.destroys_refused,n.corpses,body_quarantine.size());
   ProbeLog(line); layer_guard_skips=0; player_activations_refused=0;
+  if(const unsigned used=BodyPlacesUsed(); used>=22) { std::snprintf(line,sizeof(line),"Body places: %u of the game's 24 in use (people_looks %u, room for %u other players' own shapes)",used,people_looks,BodyRoom()); ProbeLog(line); }
   if(anims_sent || anims_in || avatar_anims || avatar_customs || avatar_anim_refused) {   // (2.2.10)
     std::snprintf(line,sizeof(line),"Poses: %u of this player's sent, %u of other players' taken; put on their characters here: states %u, custom animations %u, refused %u (not in the set / not loaded)",
                   anims_sent,anims_in,avatar_anims,avatar_customs,avatar_anim_refused);
@@ -21784,6 +26392,18 @@ float AvatarKeepRadius(int slot) {
 // script function writes it, and it is a console variable in the image's
 // data, not in the save: the save can't keep our 0, review AB-9).
 int world_trains_saved=-1;
+// 82477B78(kind, ...): every person made. Without an animation instance none;
+// a passer-by (not a script's, 82479C18, nor co-op's own) not while few are left.
+void PersonMakeHook(WmlContext* c,uint8_t* b) {
+  const uint32_t lr=uint32_t(api->get_lr(c));
+  const bool script=lr>=0x82479C18u && lr<0x8247A100u, none=!api->read_u32(0x82C079E8);
+  if(none || (!script && !making_actor && connected.load() && player_count.load()>=2 && AnimSlotsFree()<kAnimSlotsKept)) {
+    ++(none ? people_refused_no_slot : passers_refused);
+    if(none) { static unsigned logged=0; if(logged++<20) { char line[160]; std::snprintf(line,sizeof(line),"No animation instance left (77 in the game): %s not made (from %08X, %u people here)",script ? "a mission's person" : making_actor ? "a copy" : "a passer-by",lr,api->read_u32(0x8309ABAC)); ProbeLog(line); } }
+    api->set_r(c,3,0); return;
+  }
+  original_person_make(c,b);
+}
 void WorldTrains(bool off) {
   if(off) {
     const uint8_t v=api->read_u8(0x827ACF87);
@@ -22012,6 +26632,18 @@ void WorldViewsRefresh(uint32_t player,uint64_t now) {
   // active pose had it; a fresh pose that says inactive drops it at once.
   world_veto_count=0;
   if(world_mode_shared) {
+    {   // This game's own spawners: asked in the last 4 s or not (kEventSpawner on a change and every 5 s).
+      static bool said=true; static uint64_t next_say=0;
+      // (45 s: on a full street the spawners ask for nothing for 20 s and more; inside an interior they never ask.
+      // A game that just joined counts as asking until then.)
+      if(!world_spawn_since) world_spawn_since=now;
+      const bool asks=now-std::max(world_spawn_asked,world_spawn_since)<45000;
+      if(asks!=said || now>=next_say) {
+        if(asks!=said) ProbeLog(asks ? "Spawn share: this game's spawners ask for spots again: the others share the streets with it" : "Spawn share: this game's spawners ask for no spots (inside an interior?): the others keep every spot");
+        said=asks; next_say=now+5000;
+        QueueEvent(Event{kEventSpawner,{asks ? 1u : 0u},0});
+      }
+    }
     { std::lock_guard lock(pose_mutex); std::memcpy(world_veto_own,local_pose.eye,sizeof(world_veto_own)); }
     if(!world_veto_own[0] && !world_veto_own[1] && !world_veto_own[2]) std::memcpy(world_veto_own,own.eye,sizeof(world_veto_own));
     for(int i=1;i<n;++i) {
@@ -22022,6 +26654,7 @@ void WorldViewsRefresh(uint32_t player,uint64_t now) {
     }
     for(int s=0;s<kSlots;++s) {
       if(s==world_slot || !world_veto_seen[s] || !Present(s) || now-world_veto_seen[s]>cw::kVetoHoldMs) continue;
+      if(world_spawner_off[s]) { ++world_spawner_skips; continue; }   // (it fills no spot: its player is inside an interior)
       cw::SpawnView& sv=world_veto_views[world_veto_count++];
       sv.slot=uint8_t(s); std::memcpy(sv.pos,world_veto_eye[s],sizeof(sv.pos));
     }
@@ -22090,6 +26723,7 @@ void FirstVeto(bool cars,int slot,const float* p) {
 WmlGuestFunction original_people_spawn=nullptr;
 // 8240DD40(.., .., &point, ...) -> the person, or 0.
 void PeopleSpawnHook(WmlContext* c,uint8_t* b) {
+  world_spawn_asked=MonoMs();
   if(WorldVetoOn()) {
     const uint32_t at=uint32_t(api->get_r(c,5));
     if(Readable(at,12)) {
@@ -22106,6 +26740,7 @@ void PeopleSpawnHook(WmlContext* c,uint8_t* b) {
 void TrafficSpotsVeto(WmlContext* c,uint32_t out) {
   const uint32_t n=std::min<uint32_t>(uint32_t(api->get_r(c,3)),32);
   if(!n || !Readable(out,n*16)) return;
+  world_spawn_asked=MonoMs();
   PERF_SECTION("2b veto");
   uint32_t kept=0;
   for(uint32_t i=0;i<n;++i) {
@@ -22547,6 +27182,44 @@ WmlGuestFunction original_parked_pass=nullptr, original_parked_state=nullptr, or
 // no longer deletes them), one to one: the nearest of this game's own
 // undisturbed cars within 2.5 m (2D) and 3 m up or down of that point, still
 // within 1 m of its own spot, heading the same way (30 degrees).
+int WorldSlotHere() { return world_slot; }
+// Still as it was parked: nobody in it, nothing broken, on its spot. (One that was entered, hit or pushed is kept instead.)
+bool ParkedCopyAsLeft(const WorldCopy& cp) {
+  const uint32_t v=ResolveVehicle(cp.local); if(!v) return true;
+  const float dx=api->read_f32(v+20)-cp.first_pos[0], dz=api->read_f32(v+28)-cp.first_pos[2];
+  return !OccupantHandle(v,0) && !(CarDamage(v)&7) && dx*dx+dz*dz<1.0f;
+}
+bool ParkedCopyAt(const float* p) {
+  for(auto& [k,cp]:world_copies) if(cw::IsCar(cp.kind) && cp.local && cp.state==kCopyMade) if(const uint32_t v=ResolveVehicle(cp.local)) {
+    const float d[3]={api->read_f32(v+20)-p[0],api->read_f32(v+24)-p[1],api->read_f32(v+28)-p[2]};
+    if(d[0]*d[0]+d[2]*d[2]<9.0f && std::fabs(d[1])<3.0f) return true;
+  }
+  return false;
+}
+// Records refused for another game's sake whose spot is this game's by now (that player left): from state 4 back among the
+// candidates, as 8241D828 does past 80 m.
+void ParkedSpotsAgain(WmlContext* c) {
+  static uint64_t next=0;
+  const uint64_t now=MonoMs();
+  if(now<next || parked_yielded.empty()) return;
+  next=now+1000;
+  const uint32_t sp=uint32_t(api->get_r(c,1));
+  if(sp<0x5000 || !Readable(sp-0x5000,0x5000)) return;
+  std::vector<uint32_t> again;
+  for(auto it=parked_yielded.begin();it!=parked_yielded.end();) {
+    float p[3];
+    if(!ParkedRecordPos(*it,p) || api->read_u32(*it+100)!=4) { it=parked_yielded.erase(it); continue; }
+    if(!WorldVetoOn() || (WorldSpawnSlot(p,kVetoReachParked)==world_slot && !ParkedCopyAt(p))) { again.push_back(*it); it=parked_yielded.erase(it); continue; }
+    ++it;
+  }
+  if(again.empty()) return;
+  GuestScratch scratch(c);
+  for(const uint32_t r:again) {
+    const uint32_t q=api->read_u32(r+4), info=api->read_u32(q ? q+52 : r+56);
+    scratch.ctx.r3.u64=r; scratch.ctx.r4.u64=info<255 && api->read_u32(0x829A9900+info*4) ? 1 : 0; scratch.Call(0x8241D210);
+    ++parked_again;
+  }
+}
 void WorldParkedHide(WmlContext* c) {
   static uint64_t next=0;
   const uint64_t now=MonoMs();
@@ -22555,7 +27228,7 @@ void WorldParkedHide(WmlContext* c) {
   std::vector<WorldCopy*> copies;
   // (review_phase3 M6: tried every 250 ms for the copy's first 60 s, not only once: this game's own car may
   // spawn on the spot later, when this player comes nearer)
-  for(auto& [k,cp]:world_copies) if(cp.kind==cw::kKindParked && cp.local && cp.state==kCopyMade && !cp.parked_matched && now-cp.made_at<=60000) copies.push_back(&cp);
+  for(auto& [k,cp]:world_copies) if(cp.kind==cw::kKindParked && cp.local && cp.state==kCopyMade && !cp.parked_matched && now-cp.made_at<=60000 && !(parked_shared && cp.owner>world_slot && ParkedCopyAsLeft(cp))) copies.push_back(&cp);   // (parked_shared: both games filled the spot before they met: the lower slot's stays, the other game takes its own away)
   if(copies.empty()) return;
   struct Own { uint32_t rec=0; float pos[3]{}, fwd[3]{}; bool taken=false; };
   std::vector<Own> own;
@@ -22563,7 +27236,7 @@ void WorldParkedHide(WmlContext* c) {
   for(unsigned guard=0;rec && guard<64 && Readable(rec,108);++guard) {
     const uint32_t h=api->read_u32(rec+96);
     const auto w=world_objs.find(h);
-    if(api->read_u32(rec+100)==3 && w!=world_objs.end() && w->second.why==kWhyParked && w->second.parked==1) if(const uint32_t v=ResolveVehicle(h)) {
+    if(api->read_u32(rec+100)==3 && w!=world_objs.end() && (w->second.why==kWhyParked || parked_shared) && w->second.parked==1) if(const uint32_t v=ResolveVehicle(h)) {
       Own o; o.rec=rec; ObjPos(v,o.pos);
       for(int i=0;i<3;++i) o.fwd[i]=api->read_f32(v+56+i*4);
       if(Dist2D(o.pos,w->second.spot)<=1.0f) own.push_back(o);
@@ -22598,7 +27271,7 @@ void ParkedPassHook(WmlContext* c,uint8_t* b) {
   if(parked_member_depth) { original_parked_pass(c,b); return; }
   traffic_turn_slot=-1;   // (824129C8 ran before in this update: its creations are over)
   original_parked_pass(c,b);
-  if(world_mode_shared) WorldParkedHide(c);   // (3.0 phase 2b)
+  if(world_mode_shared) { WorldParkedHide(c); if(parked_shared) ParkedSpotsAgain(c); }   // (3.0 phase 2b)
   if(!WorldSpawnsOn() || !(world_member_spawns&1)) { if(!world_parked_veto.empty()) world_parked_veto.clear(); return; }
   const uint64_t now=MonoMs();
   Viewpoint* v=NextParkedView(now);
@@ -22714,6 +27387,7 @@ void TrafficSpotsHook(WmlContext* c,uint8_t* b) {
   if(!v) {
     const uint32_t out=uint32_t(api->get_r(c,3));
     original_traffic_spots(c,b);
+    if(api->get_lr(c)==0x82412F30u && uint32_t(api->get_r(c,3))) world_spawn_asked=MonoMs();   // (the traffic spawner got spots: it runs)
     if(WorldVetoOn() && api->get_lr(c)==0x82412F30u) TrafficSpotsVeto(c,out);   // (3.0 phase 2b: the spawn veto)
     return;
   }
@@ -22869,7 +27543,7 @@ void PeopleUpdateHook(WmlContext* c,uint8_t* b) {
   scratch.Call(0x82419208); const int32_t wanted=int32_t(scratch.ctx.r3.u32);
   scratch.Call(0x8240DB70); const int32_t have=int32_t(scratch.ctx.r3.u32);
   v->next_people=now+250;
-  if(have>=wanted || api->read_u32(0x8309ABAC)>=75) { ++world_b.people_full; return; }   // (never the make-room path for a member)
+  if(have>=wanted || api->read_u32(0x8309ABAC)>=75+ExtraPeople()) { ++world_b.people_full; return; }   // (never the make-room path for a member)
   {
     CameraPoseSwap cam(v->eye,v->fwd); people_pass=&cam; people_pass_slot=v->slot;
     scratch.ctx.r3.u64=1; scratch.ctx.r4.u64=v->speed>2.2352f ? 0 : 1; scratch.Call(0x8240F148);
@@ -23051,6 +27725,15 @@ void InstallWorldSpawnHooks() {
   api->hook(0x82412298,TrafficSpotsHook,&original_traffic_spots);
   api->hook(0x8240FBB0,PeopleUpdateHook,&original_people_update);
   api->hook(0x82479AB0,HumanCreateHook,&original_human_create);
+  api->hook(0x824F8838,ScriptRunHook,&original_script_run); api->hook(0x82701790,ScriptJumpHook,&original_script_jump); api->hook(0x824C0998,ScriptThreadHook,&original_script_thread);
+  if(people_looks>kGameLooks || car_looks>kGameCarLooks) { api->hook(0x8250C3D0,StreamGroupHook,&original_stream_group); api->hook(0x8250F780,LevelSlotsHook,&original_level_slots); api->hook(0x8241CA80,TableCopyHook,&original_table_copy); }
+  if(extra_people) {
+    api->hook(0x8240E538,PlacePeopleHook,&original_place_people); api->hook(0x8240FBB0,PopulationHook,&original_population); api->hook(0x8240F810,MakeWayHook,&original_make_way);
+    api->hook(0x82400968,SlotTakeHook,&original_slot_take); api->hook(0x82400B48,SlotNoteHook,&original_slot_note); api->hook(0x82400C20,SlotFreeHook,&original_slot_free);
+    api->hook(0x82400CE8,SlotRoomHook,&original_slot_room); api->hook(0x82478E68,PeopleSetupHook,&original_people_setup); api->hook(0x82400870,SlotsSetupHook,&original_slots_setup);
+  }
+  api->hook(0x826F0BC0,AnimPlayerHook,&original_anim_player); api->hook(0x8222A750,AnimsSetupHook,&original_anims_setup); api->hook(0x826F1560,PlayersSetupHook,&original_players_setup);
+  api->hook(0x82477B78,PersonMakeHook,&original_person_make); api->hook(0x82226DA8,AnimLookupHook,&original_anim_lookup);
   api->hook(0x820E9550,PedSetupHook,&original_ped_setup);
   api->hook(0x824194A8,TrafficWantedHook,&original_traffic_wanted);
   api->hook(0x82419208,PeopleWantedHook,&original_people_wanted);
@@ -23373,7 +28056,7 @@ void HandState(GuestScratch& scratch,const cw::Entry& e,cw::HandRec& r) {
   if(!o) return;
   ObjPos(o,r.pos);
   if(const auto w=world_objs.find(e.local); w!=world_objs.end()) { r.vel[0]=w->second.vel[0]; r.vel[2]=w->second.vel[1]; }
-  r.hp=api->read_f32(o+1912); r.hp_max=api->read_f32(o+1908); r.team=TeamOf(o);
+  r.hp=api->read_f32(o+1912); r.hp_max=PersonMostHp(o); r.team=TeamOf(o);
   r.combat_off=uint8_t(api->read_u8(o+3692)&0x08); r.attack=uint8_t(api->read_u8(o+3697)&0x70);
   r.ai_mode=uint16_t(api->read_u32(o+3716)); r.ai_sub=uint16_t(api->read_u32(o+3720));
   r.target_slot=r.ai_mode==10 ? HandTargetSlot(scratch,o) : 0xFF;
@@ -23513,7 +28196,7 @@ bool HandAdopt(GuestScratch& scratch,WorldCopy& c,const cw::HandRec* st,uint16_t
       if(!o || api->read_u32(o+2496)!=h) continue;
       SetCategory(scratch,o,2);
       MakePassive(o,true);
-      if(st) for(int i=0;i<st->n_crew;++i) if(st->crew[i]==p.id && st->crew_hp[i]>0) api->write_f32(o+1912,std::min(st->crew_hp[i],api->read_f32(o+1908)));
+      if(st) for(int i=0;i<st->n_crew;++i) if(st->crew[i]==p.id && st->crew_hp[i]>0) api->write_f32(o+1912,std::min(st->crew_hp[i],PersonMostHp(o)));
       const uint32_t ph=p.local;
       cw::HandRec pc{}; pc.type=cw::kHandOwner; cw::SetHandNet(pc,p.net); pc.epoch=epoch; pc.id=ph; pc.kind=cw::kKindCrew; pc.old_owner=p.owner; pc.old_id=p.id; pc.car=h;
       HandRecent pr; pr.at=now; pr.old_owner=p.owner; pr.old_id=p.id;
@@ -23554,7 +28237,7 @@ bool HandAdopt(GuestScratch& scratch,WorldCopy& c,const cw::HandRec* st,uint16_t
     const uint8_t combat=api->read_u8(o+3692), attack=api->read_u8(o+3697);
     api->write_u8(o+3692,uint8_t((combat&~0x08)|(st ? (st->combat_off&0x08) : 0)));
     api->write_u8(o+3697,uint8_t((attack&~0x70)|(st ? (st->attack&0x70) : 0)));
-    if(st && st->hp>0) api->write_f32(o+1912,st->hp_max>0 ? std::min(st->hp,st->hp_max) : st->hp);
+    if(st && st->hp>0) api->write_f32(o+1912,std::min(st->hp,PersonMostHp(o)));
     if(st && st->team<=6) api->write_u32(o+232,st->team);
     // (a fresh default behaviour; a fighter keeps its own, unless it was a puppet: review_final_shared M7, its
     // brain never ran here, so the mode and target it would keep are stale; the default fights back when hit)
@@ -23683,7 +28366,7 @@ void HandOnOffer(GuestScratch& scratch,uint8_t from,const cw::HandRec& r,uint64_
     else if(!(api->read_u32(o+216)&0x4000)) why=cw::kHandNotLoaded;
     else if(c->ped.dead || (api->read_u8(o+2569)&0x10) || ResolveVehicle(api->read_u32(o+2496))) why=cw::kHandBusy;
     else if(Dist2D(c->pos,world_views[0].eye)>cw::kHandPeople.keep && !(r.flags&cw::kHandEvac)) why=cw::kHandTooFar;
-    else { scratch.Call(0x8240DB70); if(int32_t(scratch.ctx.r3.u32)>=26 || api->read_u32(0x8309ABAC)>=75) why=cw::kHandNoRoom; }
+    else { scratch.Call(0x8240DB70); if(int32_t(scratch.ctx.r3.u32)>=26 || api->read_u32(0x8309ABAC)>=75+ExtraPeople()) why=cw::kHandNoRoom; }
   }
   if(why!=0xFF) { HandDecline(from,r,why); return; }
   acc.in.from=from; acc.in.epoch=r.epoch; acc.in.at=now;
@@ -24547,6 +29230,7 @@ std::atomic<unsigned> session_host_moves{0}, session_rejoins{0};
 unsigned session_promotions=0, session_owner_follows=0;   // network thread: lobby promotions asked; online joins started again at the lobby's new owner (review_phase4 M7)
 uint64_t session_next_owner=0, session_next_promote=0;   // network thread (review_phase4 S5: reset with the session)
 // Session events: joins, leaves, refusals, host migration (network thread).
+bool kicked_out=false;   // (network thread) the session host's kPeerLeft came with a reason set: a kick, its kJoinDeny is next
 void OnSessionMessage(coopnet::Session& sess,const coopnet::Received& m,bool host) {
   const int o=m.origin;
   { const std::string name=m.type==coopnet::kPeerJoined ? std::string(m.data.begin(),m.data.end()) : m.type==coopnet::kPeerLeft ? sess.Name(o) : std::string();
@@ -24556,11 +29240,16 @@ void OnSessionMessage(coopnet::Session& sess,const coopnet::Received& m,bool hos
       for(int s=0;s<kSlots;++s) ResetRemoteIn(s,sess.Present(s) ? sess.Name(s) : std::string());
       ResetHostWorldIn();
       session_host=sess.HostSlot(); hosting=false;   // (3.0 phase 4: the session host may be any slot)
+      const bool dedicated=sess.HostDedicated();
+      host_dedicated=dedicated;
       car_parts_reset=true;   // (2.2.10: another session's cars)
       look_to_all=true;   // (protocol 12: our appearance, clothes and car looks to everyone here)
-      char line[120]; std::snprintf(line,sizeof(line),"V2 joined as slot %d (%d players, the session host is slot %d)",int(sess.MySlot()),sess.PlayerCount(),int(sess.HostSlot()));
+      const int players=sess.PlayerCount()-(dedicated ? 1 : 0);
+      char line[200]; std::snprintf(line,sizeof(line),"V2 joined as slot %d (%d players, the session host is slot %d%s)",int(sess.MySlot()),players,int(sess.HostSlot()),dedicated ? ": a dedicated server, no player or world of its own" : "");
       ProbeLog(line);
-      Notify("Co-op: connected. You're in "+sess.Name(sess.HostSlot())+"'s game ("+std::to_string(sess.PlayerCount())+" players).");
+      DropNotices("Co-op: joining ");   // (the outcome is known: "joining..." not after it)
+      if(dedicated) Notify("Co-op: connected to the server "+sess.Name(sess.HostSlot())+" ("+std::to_string(players)+(players==1 ? " player)." : " players)."));
+      else Notify("Co-op: connected. You're in "+sess.Name(sess.HostSlot())+"'s game ("+std::to_string(sess.PlayerCount())+" players).");
       return;
     }
     case coopnet::kHostMoved: {
@@ -24571,6 +29260,7 @@ void OnSessionMessage(coopnet::Session& sess,const coopnet::Received& m,bool hos
       if(o<0 || o>=kSlots) return;
       const int old=m.data.empty() ? -1 : int(m.data[0]);
       session_host=uint8_t(o); hosting=sess.IsHost();
+      host_dedicated=false;   // (a player's game took over: the session's kJoinOk flags were the server's)
       ++session_host_moves; lock_host_moved=true;
       native_last_received=0;   // (the new host's NPC replica counts from its own)
       host_paused=false; host_state_seen=0;   // (review_phase4 M6: the old host's pause isn't the session's any more)
@@ -24592,7 +29282,10 @@ void OnSessionMessage(coopnet::Session& sess,const coopnet::Received& m,bool hos
       else std::snprintf(line,sizeof(line),"Session: host left (slot %d), successor slot %d (%s), %d players; the others link to it again%s%s",old,o,here ? "this game: the session host now, the relay, the clock, the weather and the mission lock" : SlotName(o).c_str(),sess.PlayerCount(),join_at.empty() ? "" : "; at ",join_at.c_str());
       ProbeLog(line);
       if(old==int(sess.MySlot())) Notify("Co-op: "+SlotName(o)+" is the session host now.");
-      else Notify(here ? "Co-op: the host left. You're the session host now."+(join_at.empty() ? std::string() : " Friends join at "+join_at+".") : "Co-op: the host left. "+SlotName(o)+" is the session host now.");
+      else {
+        Notify(here ? "Co-op: the host left. You're the session host now."+(join_at.empty() ? std::string() : " Friends join at "+join_at+".") : "Co-op: the host left. "+SlotName(o)+" is the session host now.");
+        host_left_said=old; host_left_said_at=MonoMs();   // (its kPeerLeft follows: "<name> left." would replace this one a second later, or before it was drawn)
+      }
       return;
     }
     case coopnet::kRejoined: {
@@ -24609,9 +29302,18 @@ void OnSessionMessage(coopnet::Session& sess,const coopnet::Received& m,bool hos
     }
     case coopnet::kJoinDeny: {
       const std::string why(m.data.begin(),m.data.end());
-      ProbeLog(("V2 join refused: "+why).c_str());
-      SetStatus(("Join refused: "+why).c_str());
-      Notify("Co-op: couldn't join - "+why+".");
+      // (A kick comes as the session host's kPeerLeft, then this with the
+      // reason: no join was sent or refused. Server test 1 read the old line,
+      // "V2 join refused" 2 ms after the kick, as an automatic new join.)
+      const bool kick=kicked_out;
+      kicked_out=false;
+      if(kick) ProbeLog(("V2 removed by the session host: "+why+" (no new join by itself: only the player's own Join starts one)").c_str());
+      else ProbeLog(("V2 join refused: "+why+" (no new try by itself)").c_str());
+      SetStatus((kick ? "Removed: "+why : "Join refused: "+why).c_str());
+      DropNotices("Co-op: joining ");   // (the outcome is known)
+      // (A kick or a ban reads as what it is, not as a failed join.)
+      if(why.rfind("removed from the server",0)==0 || why.rfind("banned from this server",0)==0) Notify("Co-op: you were "+why+".");
+      else Notify("Co-op: couldn't join - "+why+".");
       return;
     }
     case coopnet::kPeerJoined: {
@@ -24620,9 +29322,10 @@ void OnSessionMessage(coopnet::Session& sess,const coopnet::Received& m,bool hos
       ResetRemoteIn(o,name);
       car_parts_resend=true;   // (2.2.10: the broken cars this game decides, to the new player)
       look_to_joiners|=uint16_t(1u<<o); relay_tiers.Forget(o);   // (protocol 12: our appearance, clothes and car looks to them; their pose rates start over)
-      char line[160]; std::snprintf(line,sizeof(line),"V2 player joined: %s as slot %d (%d players)",name.c_str(),o,sess.PlayerCount());
+      const int players=sess.PlayerCount()-(host_dedicated.load() ? 1 : 0);   // (a dedicated server's slot isn't a player)
+      char line[160]; std::snprintf(line,sizeof(line),"V2 player joined: %s as slot %d (%d players)",name.c_str(),o,players);
       ProbeLog(line);
-      Notify("Co-op: "+(name.empty() ? std::string("a player") : name)+" joined ("+std::to_string(sess.PlayerCount())+" players).");
+      Notify("Co-op: "+(name.empty() ? std::string("a player") : name)+" joined ("+std::to_string(players)+" players).");
       return;
     }
     case coopnet::kPeerLeft: {
@@ -24633,13 +29336,17 @@ void OnSessionMessage(coopnet::Session& sess,const coopnet::Received& m,bool hos
       if(!host && o==SessionHost()) {   // (3.0: the session host; phase 4, host_migration = 1: kHostMoved came first instead, unless no successor could be reached)
         ResetHostWorldIn();
         session_host=0; hosting=false;
-        ProbeLog("V2 lost the host");
-        Notify("Co-op: lost the connection to the host. Trying to get back in...");
+        const bool dedicated=host_dedicated.exchange(false);
+        ProbeLog(dedicated ? "V2 lost the host (the dedicated server)" : "V2 lost the host");
+        // (A kick: the reason follows as kJoinDeny, and the session layer doesn't try again.)
+        kicked_out=!sess.DenyReason().empty();
+        if(!kicked_out) Notify(dedicated ? "Co-op: lost the connection to the server. Trying to get back in..." : "Co-op: lost the connection to the host. Trying to get back in...");
         for(int s=0;s<kSlots;++s) ResetRemoteIn(s,std::string());
       } else {
         char line[120]; std::snprintf(line,sizeof(line),"V2 player left: %s (slot %d)",name.c_str(),o);
         ProbeLog(line);
-        Notify("Co-op: "+name+" left.");
+        if(o==host_left_said && MonoMs()-host_left_said_at<10000) host_left_said=-1;   // ("the host left. ..." said it)
+        else Notify("Co-op: "+name+" left.");
       }
       return;
     }
@@ -24708,6 +29415,17 @@ void OnGameMessage(const coopnet::Received& m,bool host) {
       for(char& ch:name) if(uint8_t(ch)<32) ch=' ';
       for(char& ch:text) if(uint8_t(ch)<32) ch=' ';
       if(name.empty()) name=SlotName(o);
+      // (Server test 1: a server's lines time a test's steps, so each goes in
+      // the log once; at most 20 in 10 s, the rest counted.)
+      {
+        static uint64_t log_from=0; static unsigned logged=0, unlogged=0;
+        const uint64_t t=MonoMs();
+        if(t-log_from>=10000) {
+          if(unlogged) { char line[96]; std::snprintf(line,sizeof(line),"Chat: %u more lines not logged (over 20 in 10 s)",unlogged); ProbeLog(line); }
+          log_from=t; logged=unlogged=0;
+        }
+        if(logged<20) { ++logged; ProbeLog(("Chat: "+name+" (slot "+std::to_string(o)+"): "+text).c_str()); } else ++unlogged;
+      }
       std::lock_guard lock(chat_mutex);
       chat_in.push_back(name+"\t"+text);
       while(chat_in.size()>50) chat_in.pop_front();
@@ -24735,8 +29453,9 @@ void OnGameMessage(const coopnet::Received& m,bool host) {
       WornPacket w; std::memcpy(&w,packet,sizeof(w));
       if(!w.length || w.length>sizeof(w.bytes)) return;
       std::vector<uint8_t> bytes(w.bytes,w.bytes+w.length);
+      std::vector<uint16_t> cuts=coopclothing::GetCuts(w.bytes,sizeof(w.bytes),w.length);   // (after the list, in the bytes an older game leaves zero)
       std::lock_guard lock(pose_mutex);
-      if(bytes!=remote_in[o].worn) { remote_in[o].worn=bytes; remote_in[o].worn_new=true; }
+      if(bytes!=remote_in[o].worn || cuts!=remote_in[o].worn_cuts) { remote_in[o].worn=bytes; remote_in[o].worn_cuts=std::move(cuts); remote_in[o].worn_new=true; }
       return;
     }
     case kMsgProj: {
@@ -24836,7 +29555,7 @@ void OnGameMessage(const coopnet::Received& m,bool host) {
       if(hp.length>=300) return;
       HudEvent e; e.kind=hp.kind; std::memcpy(e.a,hp.a,sizeof(e.a)); e.length=hp.length; std::memcpy(e.text,hp.text,sizeof(e.text));
       std::lock_guard lock(hud_mutex);
-      if(hud_in.size()<256) hud_in.push_back(e);
+      if(hud_in.size()<1024) hud_in.push_back(e);
       return;
     }
     case kMsgMissionId: {
@@ -24951,12 +29670,13 @@ void SendDue(coopnet::Session& sess,SendState& st,bool host,uint64_t now) {
     const bool refresh=now>=st.next_refresh;
     if(refresh) st.next_refresh=now+5000;
     std::string model; std::vector<uint8_t> look, worn, morphs, extras; uint32_t sequence=0;
+    std::vector<uint16_t> cuts;   // (worn's cut ids, clothing.h PutCuts)
     {
       std::lock_guard lock(pose_mutex);
       sequence=local_pose.sequence;
       model.assign(local_pose.model,strnlen(local_pose.model,cw::kMaxModelName));
       look.assign(local_pose.look,local_pose.look+std::min<size_t>(local_pose.look_length,cw::kMaxPlayerLook));
-      worn=local_worn; extras=local_extras;
+      worn=local_worn; extras=local_extras; cuts=local_worn_cuts;
       if(local_morphs.size()==128) morphs.assign(reinterpret_cast<const uint8_t*>(local_morphs.data()),reinterpret_cast<const uint8_t*>(local_morphs.data())+128*sizeof(float));
     }
     // One kind: `bytes` as they are now, `msg` the message for them. A change
@@ -24983,7 +29703,7 @@ void SendDue(coopnet::Session& sess,SendState& st,bool host,uint64_t now) {
       uint8_t buf[sizeof(cw::AppearancePacket)+cw::kMaxModelName+cw::kMaxPlayerLook];
       if(const size_t n=cw::WriteAppearance(st.app_version,model,look.data(),look.size(),buf,sizeof(buf))) share(kShareAppearance,kMsgAppearance,key,buf,n);
     }
-    if(!worn.empty() && worn.size()<=256) { WornPacket w{{'W','W','I','1'},uint16_t(worn.size()),{}}; std::memcpy(w.bytes,worn.data(),worn.size()); share(kShareWorn,kMsgWorn,worn,&w,sizeof(w)); }
+    if(!worn.empty() && worn.size()<=256) { WornPacket w{{'W','W','I','1'},uint16_t(worn.size()),{}}; std::memcpy(w.bytes,worn.data(),worn.size()); coopclothing::PutCuts(w.bytes,sizeof(w.bytes),worn.size(),cuts); share(kShareWorn,kMsgWorn,worn,&w,sizeof(w)); }
     if(!morphs.empty()) { MorphPacket mp{{'W','M','O','1'},{}}; std::memcpy(mp.values,morphs.data(),sizeof(mp.values)); share(kShareMorph,kMsgMorph,morphs,&mp,sizeof(mp)); }
     if(!extras.empty() && extras.size()<=40) { ExtrasPacket x{{'W','A','X','1'},uint8_t(extras.size()),{}}; std::memcpy(x.bytes,extras.data(),extras.size()); share(kShareExtras,kMsgExtras,extras,&x,sizeof(x)); }
     // Car looks: reliable when new or changed and to a player who joins;
@@ -25144,6 +29864,7 @@ void NetworkLoop(sockaddr_in host_address, bool start_host) {
   cam_det_logged=false;   // (review_bandwidth M2: one camera sample per session)
   sess.PaceUnreliable(send_pacing_ms);
   sess.MaxPlayers(max_players);   // (3.0: the session host's cap; a client takes its host's from kJoinOk)
+  if(!start_host) sess.SetPassword(server_password);   // (a dedicated server with a password; a player's game asks for none)
   session_max=max_players;
   sess.RelayFilter(RelayPoseFilter);   // (review_final_shared M8)
   session_host=0; session_host_moves=0; session_rejoins=0; session_promotions=0; session_owner_follows=0; session_next_owner=0; session_next_promote=0; relay_heard_at=0; session_relinking=false; relay_rtt=0;
@@ -25175,7 +29896,7 @@ void NetworkLoop(sockaddr_in host_address, bool start_host) {
         eos_shown = t;
         if (!t.empty()) SetStatus(t.c_str());
         if (t.rfind("Online. Join code: ", 0) == 0)
-          Notify("Co-op is online. Join code: " + eos::Code() + " (also under Pause > Options). Friends pick Join Co-op and type it (up to " + std::to_string(max_players) + " players).");
+          Notify("Co-op is online. Join code: " + eos::Code() + " (also under Pause > CO-OP). Friends pick Join Co-op and type it (up to " + std::to_string(max_players) + " players).");
         else if (t.rfind("Online failed: ", 0) == 0)
           Notify("Co-op couldn't go online: " + t.substr(15));
       }
@@ -25206,7 +29927,8 @@ void NetworkLoop(sockaddr_in host_address, bool start_host) {
     // Who is in the session now (for the game thread).
     {
       uint16_t mask=0; int count=0;
-      for (int s=0;s<kSlots;++s) if (sess.Present(s)) { mask|=uint16_t(1u<<s); ++count; }
+      const bool dedicated=!host && host_dedicated.load();   // (a dedicated server's slot: no player in it)
+      for (int s=0;s<kSlots;++s) if (sess.Present(s) && !(dedicated && s==int(sess.HostSlot()))) { mask|=uint16_t(1u<<s); ++count; }
       present_mask=mask; player_count=count; my_slot=sess.MySlot(); session_max=sess.SessionMax();
       const bool now_connected=host ? count>=2 : sess.Joined();
       if (now_connected!=connected.load()) {
@@ -25218,6 +29940,7 @@ void NetworkLoop(sockaddr_in host_address, bool start_host) {
       if (now_connected) std::snprintf(text,sizeof(text),"Connected: %d players (you are player %d).",count,int(sess.MySlot())+1);
       else std::snprintf(text,sizeof(text),host ? "Hosting. Waiting for players..." : "Joining the host...");
       bool show=text!=status_shown;
+      if (!host && !now_connected && !sess.DenyReason().empty()) show=false;   // (refused or kicked: that line stays, nothing is joining)
 #ifdef WHOMPAYS_EOS
       if (use_eos.load() && !now_connected) show=false;   // Epic's own progress text is shown then
 #endif
@@ -25228,7 +29951,7 @@ void NetworkLoop(sockaddr_in host_address, bool start_host) {
       if (!host && !sess.Joined() && !told_slow_join && now-started>20000 && sess.DenyReason().empty()) {
         told_slow_join=true;
         ProbeLog("V2 no answer from the host after 20 s");
-        Notify("Co-op: no answer from the host yet. Every player needs co-op 3.0 of 2026-10-26 or newer (protocol 13; an earlier 3.0 can't join); still trying...");
+        Notify(std::string("Co-op: no answer from the host yet. ")+(use_eos.load() ? "" : "Check the host's IP, and that Windows Firewall on the host's PC lets Saints Reborn in. ")+"Every player needs co-op 3.0 of 2026-10-26 or newer (protocol 13; an earlier 3.0 can't join); still trying...");
       }
     }
     // (3.0 phase 4) The relay's state for the game thread (copies hold through
@@ -25242,7 +29965,7 @@ void NetworkLoop(sockaddr_in host_address, bool start_host) {
     if (use_eos.load() && host_migration && now>=session_next_owner && eos::state==eos::State::Ready) {
       session_next_owner=now+4000;
       eos::RefreshOwner();
-      if (!sess.IsHost() && !sess.Joined() && eos::owner_id && !eos::owner.load()) {
+      if (!sess.IsHost() && !sess.Joined() && eos::owner_id && !eos::owner.load() && sess.DenyReason().empty()) {   // (not after a refusal or a kick: that was the one automatic way back in, 4 s later)
         const sockaddr_in at=eos::AddressOf(eos::owner_id);
         if (at.sin_addr.s_addr!=sess.HostAddress().sin_addr.s_addr) {
           ++session_owner_follows;
@@ -25251,6 +29974,9 @@ void NetworkLoop(sockaddr_in host_address, bool start_host) {
           sess.StartClient(at,me);
         }
       }
+      // (A new session host that Epic made the lobby's owner: the old host left the lobby, so it is really gone.
+      // Without this the last player of a two-player session gave the session up 20 s later: "lost the connection to the host".)
+      if (eos::owner.load() && sess.AwaitingRelink()) sess.HostGoneForGood();
       if (eos::owner.load() && !sess.IsHost() && sess.Joined() && !session_relinking.load() && now>=session_next_promote) {
         session_next_promote=now+10000; ++session_promotions;
         eos::Promote(sess.HostAddress());
@@ -25320,7 +30046,7 @@ void NetworkLoop(sockaddr_in host_address, bool start_host) {
 #endif
   CloseSocket();
   connected=false;
-  present_mask=0; player_count=0; my_slot=coopnet::kNoSlot;
+  present_mask=0; player_count=0; my_slot=coopnet::kNoSlot; host_dedicated=false;
   running=false;
   WSACleanup();
 }
@@ -25345,7 +30071,7 @@ std::string EosDisplayNameRaw() {
   }
   char v[64]{};
   GetPrivateProfileStringA("settings","name","",v,sizeof(v),(std::string(self->folder)+"\\mod.ini").c_str());
-  if (!v[0]) { const char* u=std::getenv("USERNAME"); if (u) std::snprintf(v,sizeof(v),"%s",u); }
+  // No name set: "Player", never the Windows account name (often a real name).
   return v[0] ? v : "Player";
 }
 // A join code (letters / digits, 6 long) instead of an IP in join_ip.txt = join online.
@@ -25354,6 +30080,7 @@ std::string JoinCodeFrom(const std::string& text) {
   for (char ch : text) if (std::isalnum(static_cast<unsigned char>(ch))) c += char(std::toupper(static_cast<unsigned char>(ch)));
   return c;
 }
+bool stop_quiet=false;   // StartSession's own stop of the session before: no "Co-op ended." for it
 void StopSession() {
   cleanup_requested=true;
   const bool was_running = running.exchange(false);
@@ -25369,17 +30096,18 @@ void StopSession() {
   connected.store(false);
   hosting.store(false);
   SetStatus("Session stopped.");
-  Notify("Co-op ended.");
+  if(!stop_quiet) Notify("Co-op ended.");
 }
 
-bool StartSession(bool host, bool online = false) {
-  ProbeLog(host ? (online ? "Host online pressed" : "Host pressed") : "Join pressed");
+// lan: host for this network only (pause > CO-OP > Host Co-op (LAN)).
+bool StartSession(bool host, bool online = false, bool lan = false) {
+  ProbeLog(host ? (online ? "Host online pressed" : lan ? "Host LAN pressed" : "Host pressed") : "Join pressed");
   // Co-op Car Guard's fixes are built in since 2.0; the test mod isn't needed.
   if (GetModuleHandleA("CoopCarGuard.dll")) {
     ProbeLog("Co-op Car Guard is installed: not needed with co-op 2.0 (its fixes are built in)");
     Notify("Co-op: the Co-op Car Guard test mod isn't needed any more (built in). Remove the dist/mods/CoopCarGuard folder.");
   }
-  StopSession();
+  stop_quiet=true; StopSession(); stop_quiet=false;
   ProbeLog("Previous session stopped");
   std::lock_guard game_lock(game_mutex);
   native_encoded=0; native_received=0; native_available=0;
@@ -25402,15 +30130,22 @@ bool StartSession(bool host, bool online = false) {
   // Joining: join_ip.txt holds an IP (direct; IP:port for a session host that
   // took over on another port, review_phase4 M5) or a join code (online).
   std::string join_text = host ? std::string() : ReadJoinIp();
+  while (!join_text.empty() && (join_text.back() == ' ' || join_text.back() == '\r' || join_text.back() == '\t')) join_text.pop_back();
+  while (!join_text.empty() && (join_text.front() == ' ' || join_text.front() == '\t')) join_text.erase(join_text.begin());
   std::string join_ip = join_text;
   uint16_t join_port = kPort;
   if (const size_t colon = join_text.rfind(':'); colon != std::string::npos) {
     const int port = std::atoi(join_text.c_str() + colon + 1);
     if (port > 0 && port < 65536) { join_ip = join_text.substr(0, colon); join_port = uint16_t(port); }
   }
+  // An IP always joins directly: text with a '.' or ':' is never a join code
+  // (a mistyped IP went online as the code of its digits before, issue #25).
   in_addr probe{};
-  if (!host && inet_pton(AF_INET, join_ip.c_str(), &probe) != 1 && JoinCodeFrom(join_text).size() >= 4) online = true;
+  if (!host && inet_pton(AF_INET, join_ip.c_str(), &probe) != 1 && join_text.find_first_of(".:") == std::string::npos &&
+      JoinCodeFrom(join_text).size() >= 4) online = true;
   use_eos.store(online);
+  lan_only.store(false);
+  lan_refused.store(0);
   if (online) {
 #ifdef WHOMPAYS_EOS
     eos_join_code = host ? std::string() : JoinCodeFrom(join_text);
@@ -25474,16 +30209,21 @@ bool StartSession(bool host, bool online = false) {
   if (inet_pton(AF_INET, address.c_str(), &peer.sin_addr) != 1) {
     CloseSocket();
     WSACleanup();
-    SetStatus("join_ip.txt must contain an IPv4 address (or IP:port).");
+    SetStatus(("Not an IP address (like 192.168.1.20) or a join code: " + join_text.substr(0, 40)).c_str());
     return false;
   }
+  // LAN: hosted for this network, or joining a host on it (its session holds
+  // only this network's players, and a client may become its session host).
+  lan_only.store(host ? lan : coopnet::LanAddress(peer.sin_addr.s_addr));
+  if (lan_only.load()) ProbeLog(host ? "LAN only: hosting for this network (packets from outside it are dropped)" : "LAN only: joining a host on this network (packets from outside it are dropped)");
   { std::lock_guard lock(status_mutex); host_ip = address; host_port = host ? kPort : join_port; }
   hosting.store(host);
   running.store(true);
   stop_thread.store(false);
-  SetStatus(host ? "Hosting on port 27015. Waiting for players..." : "Joining host...");
-  Notify(host ? "Co-op: hosting. Friends join with your IP " + address + " (up to " + std::to_string(max_players) + " players)."
-              : "Co-op: joining " + HostIpText(false) + "...");
+  SetStatus(host ? (lan ? "Hosting on this network (LAN), port 27015. Waiting for players..." : "Hosting on port 27015. Waiting for players...") : "Joining host...");
+  Notify(host && lan ? "Co-op: hosting on this network (LAN). Friends on it pick Join Co-op and type " + LanIps() + " (up to " + std::to_string(max_players) + " players)."
+         : host      ? "Co-op: hosting. Friends join with your IP " + address + " (up to " + std::to_string(max_players) + " players)."
+                     : "Co-op: joining " + HostIpText(false) + "...");
   net_thread = std::thread([peer, host] { NetworkLoop(peer, host); });
   ProbeLog(host ? "Starting host native probe" : "Starting client native probe");
   return true;
@@ -25492,7 +30232,7 @@ bool StartSession(bool host, bool online = false) {
 // Requests from the game's own menus (the exe's Co-op rows, through the
 // exported WhompaysCoop* functions below): handled here, on the frame thread,
 // like the overlay keys.
-std::atomic<int> menu_request{0};  // 1 host, 2 join, 3 stop
+std::atomic<int> menu_request{0};  // 1 host, 2 join, 3 stop, 4 host LAN
 
 void OnFrame(void*) {
   if (const int r = menu_request.exchange(0)) {
@@ -25502,10 +30242,11 @@ void OnFrame(void*) {
     const bool online = false;
 #endif
     // Progress, the join code and errors show in the game's help box
-    // (Notify); the F6 overlay is only a debug view now.
+    // (Notify); the F6 overlay is the debug view (and the direct host's key).
     if (r == 1 && !StartSession(true, online)) Notify("Co-op: " + GetStatus());
     if (r == 2 && !StartSession(false)) Notify("Co-op: " + GetStatus());
     if (r == 3) StopSession();
+    if (r == 4 && !StartSession(true, false, true)) Notify("Co-op: " + GetStatus());
   }
   // One toggle per press: the key state can bounce for a frame right after a
   // toggle, which reopened the overlay as soon as it was closed.
@@ -25526,31 +30267,46 @@ void OnFrame(void*) {
   f6_was_down=f6_down;
   if (f6_press) {
     const uint64_t now=MonoMs();
-    if (now-last_toggle>250) { visible.store(!visible.load()); last_toggle=now; }
+    if (now-last_toggle>250) {
+      visible.store(!visible.load()); last_toggle=now;
+      ProbeLog(visible.load() ? "F6 overlay opened (text at the top left; 1-5 act while it is open)" : "F6 overlay closed");
+    }
   }
+  // Closes by itself once connected, so number keys (weapons) don't reach
+  // it during play (3 would stop the session). Watched while it is closed
+  // too: opened in a session, the first F6 closed it again at once.
+  static bool was_connected=false;
+  const bool is_connected=connected.load();
+  if (is_connected && !was_connected && visible.load()) { visible.store(false); ProbeLog("F6 overlay closed (connected: the number keys are the game's again)"); }
+  was_connected=is_connected;
+  // The number keys act only while the text is up: handed to the loader in the
+  // frame before (it draws it from then on), and not in the press that opened it.
+  static bool text_up=false;
   if (visible.load()) {
-    if (api->key_pressed('1')) StartSession(true);
-    if (api->key_pressed('2')) StartSession(false);
-    if (api->key_pressed('3')) StopSession();
+    const bool keys=text_up && MonoMs()-last_toggle>=300;
+    const int key=!keys ? 0 : api->key_pressed('1') ? 1 : api->key_pressed('2') ? 2 : api->key_pressed('3') ? 3 : api->key_pressed('4') ? 4 : api->key_pressed('5') ? 5 : 0;
+    if (key) { char line[60]; std::snprintf(line,sizeof(line),"F6 overlay: key %d (%s)",key,key==1 ? "host" : key==2 ? "join" : key==3 ? "stop" : key==4 ? "host online" : "copy of you"); ProbeLog(line); }
+    if (key==1) StartSession(true);
+    if (key==2) StartSession(false);
+    if (key==3) StopSession();
     // 4: host online (Epic Online Services): shows a join code; the other
     // player puts the code in join_ip.txt and presses 2.
-    if (api->key_pressed('4')) StartSession(true, true);
+    if (key==4) StartSession(true, true);
     // 5: a dressed copy of your own character 3 m ahead (appearance tests
     // without a second player); press 5 again to remove it.
-    if (api->key_pressed('5') && !connected.load()) copy_toggle.store(true);
-    // Closes by itself once connected, so number keys (weapons) don't reach
-    // it during play (3 would stop the session).
-    static bool was_connected=false;
-    if (connected.load() && !was_connected) visible.store(false);
-    was_connected=connected.load();
-    std::string text = "\x01" "CENTER\nWhompays Co-op\n\n";
+    if (key==5 && !connected.load()) copy_toggle.store(true);
+    // Plain text, drawn by the loader at the top left. (Until server test 2 it
+    // began with "\x01" "CENTER\n": the loader keeps every text that starts
+    // with \x01 out of what it draws (its chat's marker, mod_loader.cpp
+    // OverlayText), so F6 drew nothing while the number keys acted.)
+    std::string text = "Whompays Co-op\n\n";
 #ifdef WHOMPAYS_EOS
     if (use_eos.load() && hosting.load()) {
       const std::string c = eos::Code();
       text += "HOST (online)\nJoin code: " + (c.empty() ? std::string("...") : c) + "\n";
     } else
 #endif
-    text += hosting.load() ? "HOST\nIP: " + HostIpText(true) + "\n" : "CLIENT\n";
+    text += hosting.load() ? (lan_only.load() ? "HOST (LAN)\nIP: " : "HOST\nIP: ") + HostIpText(true) + "\n" : "CLIENT\n";
     text += connected.load() ? "CONNECTED\n" : "DISCONNECTED\n";
     if (connected.load()) {
       char world[120];
@@ -25572,11 +30328,15 @@ void OnFrame(void*) {
         text += line;
       }
     }
-    text += "\n1  Host session\n2  Join join_ip.txt\n3  Stop session\nF6 Close\n\n";
+    text += "\n1  Host session (direct, your IP)\n2  Join join_ip.txt\n3  Stop session\n4  Host online (join code)\n";
+    if (!connected.load()) text += "5  A copy of you (test)\n";
+    text += "F6 Close\n\n";
     text += GetStatus();
     api->overlay_text(text.c_str());
+    text_up=true;
   } else {
     api->overlay_text("");
+    text_up=false;
   }
 }
 
@@ -25596,6 +30356,8 @@ extern "C" WML_EXPORT int WhompaysCoopState() {
   return s;
 }
 extern "C" WML_EXPORT void WhompaysCoopHost() { menu_request.store(1); }
+// Host for this network only, by IP (the menu's Host Co-op (LAN); online builds).
+extern "C" WML_EXPORT void WhompaysCoopHostLan() { menu_request.store(4); }
 // Chat: a line typed in the game (sent to the other player when connected),
 // and the next received one as "name\ttext" (returns its length, 0 = none).
 extern "C" WML_EXPORT int WhompaysCoopChatSend(const char* text) {
@@ -25636,7 +30398,7 @@ extern "C" WML_EXPORT int WhompaysCoopInfo(char* out, int size) {
       s = "JOIN CODE: " + (c.empty() ? std::string("...") : c);
     } else
 #endif
-    s = hosting.load() ? "YOUR IP: " + HostIpText(false) : "HOST: " + HostIpText(false);
+    s = hosting.load() ? (lan_only.load() ? "LAN IP: " : "YOUR IP: ") + HostIpText(false) : "HOST: " + HostIpText(false);
     s += connected.load() ? "  (CONNECTED)" : "  (WAITING)";
   }
   for (char& ch : s) ch = char(std::toupper(static_cast<unsigned char>(ch)));
@@ -25673,8 +30435,16 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
     sync_body=GetPrivateProfileIntA("settings","body",0,(std::string(self->folder)+"\\mod.ini").c_str())!=0;
     body_test=GetPrivateProfileIntA("settings","body_test",0,(std::string(self->folder)+"\\mod.ini").c_str())!=0;
     own_body=GetPrivateProfileIntA("settings","own_body",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;
+    own_body_async=GetPrivateProfileIntA("settings","own_body_async",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;   // (performance_review_2026-12-20: "avatar: made")
     clothing_pool=GetPrivateProfileIntA("settings","clothing_pool",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;   // (3.0)
     clothing_release=GetPrivateProfileIntA("settings","clothing_release",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;   // (3.0, review_clothing_release)
+    clothing_core_first=GetPrivateProfileIntA("settings","clothing_core_first",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;   // (torso and legs first, clothing_at_the_cap)
+    clothing_wear_fallback=GetPrivateProfileIntA("settings","clothing_wear_fallback",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;
+    clothing_cut_ids=GetPrivateProfileIntA("settings","clothing_cut_ids",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;   // (clothing_at_the_cap, round 2)
+    clothing_hide_bare=GetPrivateProfileIntA("settings","clothing_hide_bare",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;
+    first_dressing_queued=GetPrivateProfileIntA("settings","first_dressing_queued",1,(std::string(self->folder)+"\\mod.ini").c_str())!=0;   // (performance_review_2026-12-20 #1)
+    clothing_idle_give_back_ms=uint64_t(std::clamp<int>(GetPrivateProfileIntA("settings","clothing_idle_give_back_s",120,(std::string(self->folder)+"\\mod.ini").c_str()),0,3600))*1000;   // (#5; 0 = off)
+    clothing_detail_m=float(std::clamp<int>(GetPrivateProfileIntA("settings","clothing_detail_m",40,(std::string(self->folder)+"\\mod.ini").c_str()),0,130));   // (#6; 0 = off)
     clothing_item_sized=GetPrivateProfileIntA("settings","clothing_item_sized",0,(std::string(self->folder)+"\\mod.ini").c_str())!=0;   // (memory_plan_12 section 1, phase B)
     clothing_size_log=std::min<unsigned>(GetPrivateProfileIntA("settings","clothing_size_log",0,(std::string(self->folder)+"\\mod.ini").c_str()),1000);   // (phase A)
     {
@@ -25692,7 +30462,23 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
       share_cutscenes=_stricmp(cutscenes,"own")!=0;
     }
   }
-  probe_log.open(std::string(self->folder)+"\\coop-"+std::to_string(GetCurrentProcessId())+".log",std::ios::trunc);
+  // One log a start, named by its start time and process id (coop-20261219-184302-244.log): no start writes over
+  // another's. Under Wine every start gets the same process id, and the old name coop-<pid>.log lost a night of Mac
+  // test runs that way. The newest 60 logs are kept, older ones removed.
+  {
+    const std::string dir=std::string(self->folder)+"\\";
+    SYSTEMTIME t; GetLocalTime(&t);
+    char stamp[64]; std::snprintf(stamp,sizeof(stamp),"coop-%04u%02u%02u-%02u%02u%02u-%lu.log",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,GetCurrentProcessId());
+    std::vector<std::pair<uint64_t,std::string>> old;
+    WIN32_FIND_DATAA f; HANDLE h=FindFirstFileA((dir+"coop-*.log").c_str(),&f);
+    if(h!=INVALID_HANDLE_VALUE) {
+      do old.push_back({uint64_t(f.ftLastWriteTime.dwHighDateTime)<<32|f.ftLastWriteTime.dwLowDateTime,f.cFileName}); while(FindNextFileA(h,&f));
+      FindClose(h);
+    }
+    std::sort(old.begin(),old.end());
+    for(size_t k=0;k+59<old.size();++k) DeleteFileA((dir+old[k].second).c_str());
+    probe_log.open(dir+stamp,std::ios::trunc);
+  }
   StartCrashReports(self->folder);
   {
     const std::string ini=std::string(self->folder)+"\\mod.ini";
@@ -25701,6 +30487,11 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
     pin_top=GetPrivateProfileIntA("settings","pin_top",1,ini.c_str())!=0;
     people_level0=GetPrivateProfileIntA("settings","people_level0",1,ini.c_str())!=0;
     drop_own_mission=GetPrivateProfileIntA("settings","drop_own_mission",1,ini.c_str())!=0;
+    mission_anyone=GetPrivateProfileIntA("settings","mission_anyone",1,ini.c_str())!=0;   // (on when the line is missing)
+    mission_return=GetPrivateProfileIntA("settings","mission_return",1,ini.c_str())!=0;   // (server-1: on when the line is missing)
+    ProbeLog(mission_anyone ? "mod.ini mission_anyone = 1: another player's pickup of a mission's object counts here, and a mission's distances are the nearest player's" : "mod.ini mission_anyone = 0: only the mission host's own player picks up a mission's objects and counts in its distances");
+    ProbeLog(mission_return ? "mod.ini mission_return = 1: a player whose game mirrors another player's mission is put back where it stood at the mission's start when the mission fails or the mission host leaves (not from a car, dead, busted or within 30 m of the spot)"
+                            : "mod.ini mission_return = 0: a player whose game mirrors another player's mission stays where the mission left it");
     pin_host_models=GetPrivateProfileIntA("settings","preload_host_models",0,ini.c_str())!=0;
     model_budget=GetPrivateProfileIntA("settings","model_budget",1,ini.c_str())!=0;   // (2.4: the host's shared model budget)
     keep_worn_models=GetPrivateProfileIntA("settings","keep_worn_models",1,ini.c_str())!=0;
@@ -25709,7 +30500,7 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
     pose_tiers=GetPrivateProfileIntA("settings","pose_tiers",1,ini.c_str())!=0;   // (protocol 12)
     send_pacing_ms=uint32_t(std::clamp(int(GetPrivateProfileIntA("settings","send_pacing_ms",10,ini.c_str())),0,50));
     if(!pose_tiers) ProbeLog("mod.ini pose_tiers = 0: the session host passes on every pose (no distance tiers)");
-    max_players=std::clamp(int(GetPrivateProfileIntA("settings","max_players",8,ini.c_str())),2,int(kSlots));   // (3.0)
+    max_players=std::clamp(int(GetPrivateProfileIntA("settings","max_players",12,ini.c_str())),2,int(kSlots));   // (3.0)
     { char l[140]; std::snprintf(l,sizeof(l),"mod.ini max_players = %d: a session this game hosts takes at most %d players (itself included)",max_players,max_players); ProbeLog(l); }
     look_restore=GetPrivateProfileIntA("settings","look_restore",1,ini.c_str())!=0;   // (3.0: on when the line is missing)
     ProbeLog(look_restore ? "mod.ini look_restore = 1: in a session, this player's look is put back after the game's revert to the save (a mission's end, cancel or restart)"
@@ -25723,6 +30514,7 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
              : clothing_release ? "Clothing pool on (mod.ini clothing_pool = 1): components per category for what the players here wear, everyone's base layer first, 1 MB arenas, 12 MB kept free (11 MB at the lowest of 5 min; 16 MB the first 5 min), far players in the base layer when short, memory given back below 8 MB and after the session (clothing_release = 1)"
              : "Clothing pool on (mod.ini clothing_pool = 1): components per category for what the players here wear, everyone's base layer first, 1 MB arenas, 12 MB kept free (11 MB at the lowest of 5 min; 16 MB the first 5 min), far players in the base layer when short; mod.ini clothing_release = 0: its memory kept until the game exits");
     own_body_max=std::min<unsigned>(GetPrivateProfileIntA("settings","own_body_max",0,ini.c_str()),12);   // (3.0, memory_fair_notes 2; 0 by default since own_body_slots)
+    high_memory=GetPrivateProfileIntA("settings","high_memory",1,ini.c_str())!=0;
     own_body_slots=coopclothing::BodySlots(int(GetPrivateProfileIntA("settings","own_body_slots",2,ini.c_str())));   // (memory_plan_12 section 2)
     if(own_body && !own_body_slots) { own_body=false; ProbeLog("Own body off (mod.ini own_body_slots = 0): every other player shows this game's body shape, no body block"); }
     if(own_body) {
@@ -25739,6 +30531,8 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
     { char mode[16]{}; GetPrivateProfileStringA("settings","world_mode","area",mode,sizeof(mode),ini.c_str());   // (3.0)
       world_mode_shared=_stricmp(mode,"shared")==0;
       handover=GetPrivateProfileIntA("settings","handover",1,ini.c_str())!=0;   // (3.0 phase 3: on when the line is missing, as mod.ini ships it; shared only)
+      share_aims=GetPrivateProfileIntA("settings","people_aim",1,ini.c_str())!=0;
+      parked_shared=GetPrivateProfileIntA("settings","parked_shared",1,ini.c_str())!=0;
       host_migration=world_mode_shared && GetPrivateProfileIntA("settings","host_migration",1,ini.c_str())!=0;   // (3.0 phase 4: shared only)
       if(world_mode_shared) ProbeLog(host_migration ? "mod.ini host_migration = 1 (3.0 phase 4): the session goes on when its host leaves (the lowest slot still there takes over)" : "mod.ini host_migration = 0: the session ends when its host leaves");
       if(world_mode_shared) ProbeLog(handover ? "mod.ini world_mode = shared (3.0 phase 3): every game owns its world and streams it per object; spawn spots go to the nearest active player's game, the density is shared, parked cars stream once disturbed; one police response per group of wanted players, the mission lock (the mission host: whoever started it), items by their dropper's game, owner models, budgets per viewer; handover = 1: people and traffic change owner in place"
@@ -25746,9 +30540,24 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
     world_actions=GetPrivateProfileIntA("settings","world_actions",1,ini.c_str())!=0;
     share_waypoints=GetPrivateProfileIntA("settings","waypoints",1,ini.c_str())!=0;   // (2.2.19)
     share_mission_icons=GetPrivateProfileIntA("settings","mission_icons",1,ini.c_str())!=0;   // (2.4)
-    share_mission_cars=GetPrivateProfileIntA("settings","mission_cars",0,ini.c_str())!=0;     // (2.4, experimental: off when the line is missing)
+    people_looks=GetPrivateProfileIntA("settings","people_looks",0,ini.c_str());
+    if(!people_looks) {   // (0: by the world. Shared, every player's game picks its own passers-by: with 12 looks up to 4 of 10 people were left out on the others' screens)
+      char mode[16]{}; GetPrivateProfileStringA("settings","world_mode","area",mode,sizeof(mode),ini.c_str());
+      people_looks=_strnicmp(mode,"shared",6)==0 ? 18 : 12;
+    }
+    people_looks=std::clamp<unsigned>(people_looks,12,20);   // (not 32: BodyRoom)
+    car_looks=std::clamp(int(GetPrivateProfileIntA("settings","car_looks",8,ini.c_str())),8,24);
+    extra_people=std::clamp(int(GetPrivateProfileIntA("settings","extra_people",0,ini.c_str())),0,175);
+    explanation_seconds=std::clamp(int(GetPrivateProfileIntA("settings","explanation_seconds",12,ini.c_str())),0,600);
+    script_catch=GetPrivateProfileIntA("settings","script_errors",1,ini.c_str())!=0;         // (on when the line is missing)
+    share_mission_cars=GetPrivateProfileIntA("settings","mission_cars",1,ini.c_str())!=0;     // (2.4; on when the line is missing)
     share_player_mission_cars=GetPrivateProfileIntA("settings","player_mission_cars",1,ini.c_str())!=0;   // (3.0: on when the line is missing)
     hidden_cars_unsolid=GetPrivateProfileIntA("settings","hidden_cars_ghost",1,ini.c_str())!=0;      // (3.0: on when the line is missing)
+    { char pw[64]{}; GetPrivateProfileStringA("settings","server_password","",pw,sizeof(pw),ini.c_str()); server_password=pw; }   // (dedicated servers)
+    mission_credit=GetPrivateProfileIntA("settings","mission_credit",1,ini.c_str())!=0;              // (issue #92: on when the line is missing)
+    share_activity_scores=GetPrivateProfileIntA("settings","activity_scores",1,ini.c_str())!=0;      // (issue #92: on when the line is missing)
+    share_crew_mission_cars=GetPrivateProfileIntA("settings","mission_crew_cars",0,ini.c_str())!=0;  // (issue #92, experimental: off when the line is missing)
+    { char l[260]; std::snprintf(l,sizeof(l),"Mission credit (mod.ini): mission_credit = %d (other players' hits on the mission's player-only kill targets count), activity_scores = %d (Insurance Fraud and Mayhem points of every player), mission_crew_cars = %d (experimental)",int(mission_credit),int(share_activity_scores),int(share_crew_mission_cars)); ProbeLog(l); }
     ProbeLog(share_player_mission_cars ? "mod.ini player_mission_cars = 1: a host mission car a player sits in streams with its passengers to the mission's end; a member hides its own twin of it"
                                        : "mod.ini player_mission_cars = 0: the host's mission cars stream only as mission_cars says (2.4)");
     ProbeLog(hidden_cars_unsolid ? "mod.ini hidden_cars_ghost = 1: a car co-op or a mirrored mission keeps hidden is taken out of the collisions"
@@ -25757,12 +30566,15 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
     mission_cutscene_follow_m=std::clamp<unsigned>(GetPrivateProfileIntA("settings","mission_cutscene_follow_m",40,ini.c_str()),6,2000);
     name_tags=GetPrivateProfileIntA("settings","name_tags",1,ini.c_str())!=0;          // (2.4)
     name_tag_m=float(std::clamp<int>(int(GetPrivateProfileIntA("settings","name_tag_m",150,ini.c_str())),10,1000));
+    name_tag_max=std::clamp<int>(int(GetPrivateProfileIntA("settings","name_tag_max",12,ini.c_str())),1,kSlots);
+    name_tag_stack=GetPrivateProfileIntA("settings","name_tag_stack",1,ini.c_str())!=0;
     player_list=GetPrivateProfileIntA("settings","player_list",1,ini.c_str())!=0;     // (3.0)
     share_props=GetPrivateProfileIntA("settings","props",1,ini.c_str())!=0;   // (2.2.23: off by default; 2.4: on by default)
     share_stances=GetPrivateProfileIntA("settings","stances",0,ini.c_str())!=0;   // (2.2.25; 2.4: off when the line is missing)
     share_items=GetPrivateProfileIntA("settings","items",1,ini.c_str())!=0;       // (2.2.25; 2.4: on by default)
     puppets=GetPrivateProfileIntA("settings","puppets",0,ini.c_str())!=0;        // (3.0: off when the line is missing)
     if(puppets) ProbeLog("Puppet copies on (mod.ini puppets = 1): copies of other games' people on foot have their own AI off and play the owner's stances");
+    notice_seconds=float(std::clamp<int>(int(GetPrivateProfileIntA("settings","notice_seconds",5,ini.c_str())),2,15));   // (how long a co-op message stays when no newer one follows)
     keep_corpses=GetPrivateProfileIntA("settings","corpses",1,ini.c_str())!=0;    // (2.4: dead copies kept until the host removes them)
     view_holds=GetPrivateProfileIntA("settings","view_holds",1,ini.c_str())!=0;   // (3.0, the fades fix: on when the line is missing, review_overnight M3)
     if(!view_holds) ProbeLog("mod.ini view_holds = 0: no removal held for another player's view; copies fade when their game removes them (as before the fades fix)");
@@ -25772,6 +30584,10 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
     emote_sets=GetPrivateProfileIntA("settings","emote_sets",1,ini.c_str())!=0;   // (3.0, protocol 13: on when the line is missing)
     ProbeLog(emote_sets ? "mod.ini emote_sets = 1: the animation set an emote borrows goes with it and is borrowed by the character in the other games; their file emotes' held tracks are freed here"
                         : "mod.ini emote_sets = 0: no emote set sent or borrowed; only emotes in the character's own set show, as before");
+    taunts=GetPrivateProfileIntA("settings","taunts",1,ini.c_str())!=0;   // (on when the line is missing)
+    action_wait_ms=std::clamp(int(GetPrivateProfileIntA("settings","action_wait",1500,ini.c_str())),0,5000);   // (1500 when the line is missing)
+    ProbeLog(taunts ? "mod.ini taunts = 1: in a session the D-pad plays a taunt (up) or the compliment (down) on this player, shown on the other screens"
+                    : "mod.ini taunts = 0: the D-pad plays no taunt (single player has none)");
     voice_sync=GetPrivateProfileIntA("settings","voice_sync",1,ini.c_str())!=0;   // (3.0, protocol 13: on when the line is missing)
     ProbeLog(voice_sync ? "mod.ini voice_sync = 1: this player's voice lines go to the players within 170 m and theirs are said on their characters here"
                         : "mod.ini voice_sync = 0: no voice lines sent or said; other players' characters stay silent");
@@ -25797,9 +30613,17 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
     ProbeLog("Voice: the hook on the game's lines (SAY_LINE 82219298) didn't install: mod.ini voice_sync not used");
     voice_sync=false;
   }
-  ProbeLog((std::string("Whompays Coop 3.0 (= 2.4 + world_mode = shared: every game runs the world around its own player and streams it to the players near it, people and cars change owner in place, the session goes on when its host leaves; the player list; the clothing pool): up to ")+std::to_string(max_players)+" players in one shared world (mod.ini max_players, 2-12), per-player wanted levels; protocol 13 (docs/COOP_V2.md)").c_str());
+  ProbeLog((std::string("Whompays Coop 3.1 (= 3.0 + the session, clothing, mission and action fixes of the two-machine tests + high memory; 3.0 = 2.4 + world_mode = shared: every game runs the world around its own player and streams it to the players near it, people and cars change owner in place, the session goes on when its host leaves; the player list; the clothing pool): up to ")+std::to_string(max_players)+" players in one shared world (mod.ini max_players, 2-12), per-player wanted levels; protocol 13 (docs/COOP_V2.md)").c_str());
   if (api->hook(0x82209E30, UpdateHook, &original_update) != 0) return 2;
   api->hook(0x82212728, MissionStartHook, &original_mission_start);
+  if(mission_anyone) {   // (the nearest player counts in a mission's distances)
+    api->hook(0x824CD4F8,DistCharHook,&original_dist_char); api->hook(0x824CD608,DistNavHook,&original_dist_nav); api->hook(0x824CD6F0,DistVehicleHook,&original_dist_vehicle);
+    api->hook(0x824D7C70,PartyAddHook,&original_party_add); api->hook(0x824D8248,PartyDismissHook,&original_party_dismiss);
+    api->hook(0x824EA330,TriggerRunHook,&original_trigger_run);
+    api->hook(0x822E00E0,TailingHook,&original_tailing); api->hook(0x824D4290,NotorietyGetHook,&original_notoriety_get);
+    api->hook(0x824D0A50,InVehicleHook,&original_in_vehicle);
+    api->hook(0x824D05E0,InPartyHook,&original_in_party); api->hook(0x824D84B0,DismissAllHook,&original_dismiss_all);
+  }
   api->hook(0x821F9098, CutsceneStartHook, &original_cutscene_start);
   api->hook(0x821F9700, CutsceneEndHook, &original_cutscene_end);       // (2.3.4)
   api->hook(0x8241BD40, SlotRecomputeHook, &original_slot_recompute);   // (2.3.4, diagnostic)
@@ -25808,6 +30632,22 @@ extern "C" WML_EXPORT int wml_mod_init(const WmlApi* loader, const WmlMod* mod) 
   api->hook(0x822EF440, ObjectiveHook, &original_objective);
   api->hook(0x822E52C8, HelpHook, &original_help);
   api->hook(0x82215360, MissionEndHook, &original_mission_end);
+  api->hook(0x821A39C8, ActivityRunHook, &original_activity_run);
+  api->hook(0x821BADD0, FraudPanelHook, &original_fraud_panel);
+  api->hook(0x822A68A8, CompletedPageHook, &original_completed_page);
+  api->hook(0x82312590, WearBitsHook, &original_wear_bits);
+  api->hook(0x8248A7A8, PieceMarksHook, &original_piece_marks);
+  api->hook(0x8248A900, PiecePartsHook, &original_piece_parts);
+  api->hook(0x82538B90, CarInWorldHook, &original_car_in_world);
+  api->hook(0x823FECE8, InWorldHook, &original_in_world);
+  api->hook(0x825F2558, SoundRing<0>::Hook, &SoundRing<0>::original);
+  api->hook(0x825F25A8, SoundRing<1>::Hook, &SoundRing<1>::original);
+  api->hook(0x825F2698, SoundRing<2>::Hook, &SoundRing<2>::original);
+  api->hook(0x825F26F8, SoundRing<3>::Hook, &SoundRing<3>::original);
+  api->hook(0x825F2758, SoundRing<4>::Hook, &SoundRing<4>::original);
+  api->hook(0x8250F160, WaitModelHook, &original_wait_model);
+  api->hook(0x820D8168, AiTargetHook, &original_ai_target);
+  api->hook(0x82704600, StackStopHook, &original_stack_stop);
   api->hook(0x8220C778, PauseHook, &original_pause);
   api->hook(0x8220C868, UnpauseHook, &original_unpause);   // (3.0: the unlock popup's sound pause paid back)
   api->hook(0x823494D0, MenuContextHook, &original_menu_context);

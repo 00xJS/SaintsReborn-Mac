@@ -29,6 +29,24 @@ uint64_t HwProfile::gpu_budget_mb() const {
   return dedicated_vram_mb;
 }
 
+bool WineOnMac() {
+#ifdef _WIN32
+  static const bool mac = [] {
+    // Wine's ntdll has wine_get_host_version; Windows' has not.
+    typedef void(__cdecl * WineGetHostVersion)(const char** sysname, const char** release);
+    auto host_version = reinterpret_cast<WineGetHostVersion>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_host_version"));
+    const char* sysname = nullptr;
+    const char* release = nullptr;
+    if (host_version) host_version(&sysname, &release);
+    return sysname && std::strcmp(sysname, "Darwin") == 0;
+  }();
+  return mac;
+#else
+  return false;
+#endif
+}
+
 bool HwProfile::weak_gpu() const {
   // Test aid: a file named "force_weak_gpu" next to the exe.
   static const bool forced = [] {
@@ -109,17 +127,9 @@ HwProfile Detect() {
   // CPU and the GPU, but the toolkit's Direct3D reports most of it as
   // "dedicated VRAM". Size the GPU budgets as for an integrated GPU, so the
   // texture cache leaves room for the game itself.
-  {
-    typedef void(__cdecl * WineGetHostVersion)(const char** sysname, const char** release);
-    auto host_version = reinterpret_cast<WineGetHostVersion>(
-        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_host_version"));
-    const char* sysname = nullptr;
-    const char* release = nullptr;
-    if (host_version) host_version(&sysname, &release);
-    if (sysname && std::strcmp(sysname, "Darwin") == 0 && p.adapter_index >= 0) {
-      p.unified_memory = true;   // budget like an iGPU; the GPU itself is not weak
-      if (p.shared_mem_mb < p.total_ram_mb) p.shared_mem_mb = p.total_ram_mb;
-    }
+  if (WineOnMac() && p.adapter_index >= 0) {
+    p.unified_memory = true;   // budget like an iGPU; the GPU itself is not weak
+    if (p.shared_mem_mb < p.total_ram_mb) p.shared_mem_mb = p.total_ram_mb;
   }
 #endif
   return p;

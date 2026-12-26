@@ -9,8 +9,8 @@ files, you are responsible for complying with them.
 
 ## ReXGlue SDK
 
-https://github.com/rexglue/rexglue-sdk — `patches/rexglue-sdk.patch` is a
-modification of this software and is distributed under the same license:
+https://github.com/rexglue/rexglue-sdk — the patches in `patches/rexglue-sdk` are
+a modification of this software and are distributed under the same license:
 
 ```
 Copyright (c) 2026, Tom Clay <tomc@tctechstuff.com>
@@ -54,7 +54,7 @@ Downloaded by CMake when the game is built (`build/game/_deps`):
 | Project | License |
 |---|---|
 | [Lua](https://www.lua.org) 5.4 | MIT |
-| [MinHook](https://github.com/TsudaKageyu/minhook) | BSD-2-Clause |
+| [MinHook](https://github.com/TsudaKageyu/minhook) | BSD-2-Clause (with `patches/minhook-trampoline.patch` applied) |
 
 ## ReXGlue SDK dependencies
 

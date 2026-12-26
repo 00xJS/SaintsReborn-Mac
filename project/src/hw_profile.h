@@ -30,4 +30,9 @@ struct HwProfile {
 // Detected once (cheap after the first call).
 const HwProfile& GetHwProfile();
 
+// Saints Reborn on Mac: running under Wine whose host is macOS (Apple's Game
+// Porting Toolkit). Proton and Wine on Linux are not, and keep the normal
+// paths. Cheap, and safe to call before main().
+bool WineOnMac();
+
 }  // namespace sr

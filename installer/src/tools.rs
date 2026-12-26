@@ -14,6 +14,8 @@ pub struct Toolchain {
     pub llvm_bin: PathBuf,
     pub cmake: PathBuf,
     pub git: PathBuf,
+    /// Python 3: the SDK build runs a script with it.
+    pub python: PathBuf,
     pub winsysroot: PathBuf,
     /// CMake toolchain file for building Windows programs on Linux.
     pub cross_file: Option<PathBuf>,
@@ -159,6 +161,28 @@ fn find_git(r: &Reporter) -> Result<PathBuf> {
             anyhow::anyhow!(
                 "Git was not found. Install it with your package manager (for example \
                  'sudo apt install git' or 'sudo pacman -S git') and press Install again."
+            )
+        })
+    }
+}
+
+/// The Python the SDK build uses. On Windows always Setup's own: many PCs have
+/// none, and the python.exe Windows puts on the PATH may only open the
+/// Microsoft Store.
+fn find_python(r: &Reporter) -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let p = ensure(r, &config::PYTHON)?.join("python.exe");
+        fsx::require(&p, "Python (python.exe)")?;
+        Ok(p)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = r;
+        platform::which("python3").ok_or_else(|| {
+            anyhow::anyhow!(
+                "Python 3 was not found. Install it with your package manager (for example \
+                 'sudo apt install python3' or 'sudo pacman -S python') and press Install again."
             )
         })
     }
@@ -350,6 +374,8 @@ pub fn ensure_all(r: &Reporter, accept_license: bool, install_dir: &Path) -> Res
     r.log(format!("Build tools folder: {}", root.display()));
     let git = find_git(r)?;
     r.log(format!("Git: {}", git.display()));
+    let python = find_python(r)?;
+    r.log(format!("Python: {}", python.display()));
     let mut dirs = Vec::new();
     for d in config::TOOLS {
         dirs.push(ensure(r, d)?);
@@ -381,6 +407,7 @@ pub fn ensure_all(r: &Reporter, accept_license: bool, install_dir: &Path) -> Res
         cmake: cmake_dir.join("bin").join(format!("cmake{EXE}")),
         llvm_bin,
         git,
+        python,
         winsysroot,
         cross_file,
         env,
@@ -396,6 +423,25 @@ pub fn ensure_all(r: &Reporter, accept_license: bool, install_dir: &Path) -> Res
             "The downloaded clang does not run ({}).",
             tc.clang().display()
         );
+    }
+    // Clang folders of earlier versions (llvm-19.1.5 before the v0.15 SDK)
+    // in this toolchain folder: about 0.8 GB each, no longer used.
+    if let Some(current) = tc.clang().parent().and_then(|bin| bin.parent())
+        && let Ok(entries) = fs::read_dir(&root)
+    {
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with("llvm-") && p.is_dir() && p != current {
+                match fsx::remove_dir(&p) {
+                    Ok(()) => r.log(format!("Removed the old clang {}", p.display())),
+                    Err(e) => r.log(format!(
+                        "Could not remove the old clang {}: {e}",
+                        p.display()
+                    )),
+                }
+            }
+        }
     }
     // The old shared toolchain folder (%LOCALAPPDATA%\SaintsReborn\tools)
     // is no longer used: free its space.

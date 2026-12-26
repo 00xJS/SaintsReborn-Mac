@@ -10,36 +10,48 @@
 // Right after the game adds the Mini Map View row, our rows are added with
 // selectors of our own in guest memory (so they sit above Restore to
 // Defaults). Left / right change a row's choice; most rows apply it at once
-// (polled from the input hook). Resolution applies with A / Enter: the
-// draw_resolution_scale cvars change and the D3D12 command processor rebuilds
-// its context with the new scale at the end of the frame (IssueSwap).
+// (polled from the input hook). Resolution applies with A / Enter: the D3D12
+// driver's RexSetDrawResolutionScale export has the command processor rebuild
+// its context with the new scale at the end of the frame (IssueSwap); the
+// gpu.resolution_scale settings themselves apply only at start-up.
 //
 // Settings are saved next to the exe and read at start-up:
 //   res_scale.txt (1-3), start_windowed (file = windowed), vsync (file = on),
 //   fps_cap.txt, show_fps (file = shown), aspect.txt (4:3 ... 21:9, read at
-//   start-up; the old widescreen_off file counts as 4:3), mouse_sensitivity.txt,
-//   aim_assist_off (file = aim assist off).
+//   start-up; the old widescreen_off file counts as 4:3), draw_distance.txt
+//   (0-2), mouse_sensitivity.txt, aim_assist_off (file = aim assist off).
+//
+// Lighting rows: Lighting Style / Ambient Occlusion / Bloom / Exposure / Haze
+// rewrite the scene_post switch file (and scene_post.off for Style = Off).
+// The Direct3D 12 driver's scene post pass (scene_post.cpp in the SDK patches)
+// reads that file again every 120 frames, so a change shows within a second
+// or two, also from the pause menu. Without the file the pass is off: the
+// original lighting. Tokens the menu does not own (ao_radius=40, debug
+// switches) are kept.
 
 #include "options_menu.h"
+#include "sr_call_frame.h"
+#include "sr_settings.h"
+#include "sr_runtime.h"
 
 #include "coop_menu.h"
 #include "kbm.h"
+#include "native_renderer_bridge.h"
 #include "perf_monitor.h"
 #include "saintsrow_config.h"
 #include "saintsrow_init.h"
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
-#include <rex/ppc/function.h>
-#include <rex/system/kernel_state.h>
+#include <rex/logging/log_category.h>
+
+#include <windows.h>
 
 namespace {
 
@@ -138,20 +150,57 @@ int ReadScaleFile() {
 int g_running_scale = ReadScaleFile();
 sr::OptionsHost g_host;
 
-constexpr int kFpsCaps[] = {30, 60, 90, 120, 0};
+constexpr int kFpsCaps[] = {30, 60, 90, 120, 144, 0};
 constexpr double kSensitivities[] = {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0};
 
 constexpr uint32_t kShadowSetting = 0x827D6C90u;  // r_shadows (u32)
 uint32_t GuestShadowSetting() {
-  uint8_t* base = REX_KERNEL_STATE()->memory()->virtual_membase();
+  uint8_t* base = sr::GuestBase();
   uint32_t v;
   std::memcpy(&v, base + kShadowSetting, 4);
   return __builtin_bswap32(v);
 }
 void SetGuestShadowSetting(uint32_t v) {
-  uint8_t* base = REX_KERNEL_STATE()->memory()->virtual_membase();
+  uint8_t* base = sr::GuestBase();
   const uint32_t be = __builtin_bswap32(v);
   std::memcpy(base + kShadowSetting, &be, 4);
+}
+
+// Draw distance: everything the game fades out by distance (detailed buildings,
+// trees, props, people, cars) is measured with sub_821287B0, camera distance x
+// the constant at 0x82089A60 (0.76975), which nothing else reads. A smaller
+// constant draws all of it from further away.
+constexpr uint32_t kDistanceFactor = 0x82089A60u;
+constexpr float kDistanceOriginal = 0.76975f;
+constexpr float kDistanceScale[] = {1.0f, 0.75f, 0.5f};  // 1x, 1.33x and 2x as far
+int ReadDrawDistance() {
+  int v = 0;
+  if (FILE* f = std::fopen("draw_distance.txt", "rb")) {
+    if (std::fscanf(f, "%d", &v) != 1 || v < 0 || v > 2) v = 0;
+    std::fclose(f);
+  }
+  return v;
+}
+int g_draw_distance = 0;
+void SetGuestDrawDistance(uint8_t* base, int choice) {
+  static float original = 0.0f;
+  uint8_t* at = base + kDistanceFactor + SrHostOffset(kDistanceFactor);
+  uint32_t be;
+  if (original == 0.0f) {
+    std::memcpy(&be, at, 4);
+    be = __builtin_bswap32(be);
+    std::memcpy(&original, &be, 4);
+  }
+  // Another build of the game, or a mod that has set it: leave it alone.
+  if (std::fabs(original - kDistanceOriginal) > 0.0001f) return;
+  const float v = original * kDistanceScale[choice];
+  std::memcpy(&be, &v, 4);
+  be = __builtin_bswap32(be);
+  DWORD old;
+  if (!VirtualProtect(at, 4, PAGE_READWRITE, &old)) return;
+  std::memcpy(at, &be, 4);
+  VirtualProtect(at, 4, old, &old);
+  g_draw_distance = choice;
 }
 
 // Aim assist (controller): the game's console toggles aim_assist_slow (the
@@ -167,6 +216,142 @@ bool AimAssistOn() {
 void SetGuestAimAssist(uint8_t* base, bool on) {
   base[kAimAssistSlow] = on ? 1 : 0;
   base[kAimAssistSteer] = on ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Lighting (scene_post) rows. The file holds space separated tokens
+// (key=value or a bare switch); see scene_post.cpp ParseOptions.
+// ---------------------------------------------------------------------------
+std::vector<std::string> SplitTokens(const std::string& text) {
+  std::vector<std::string> out;
+  std::string cur;
+  for (char c : text) {
+    if (c == ' ' || c == ',' || c == '\n' || c == '\r' || c == '\t') {
+      if (!cur.empty()) out.push_back(cur);
+      cur.clear();
+    } else {
+      cur.push_back(c);
+    }
+  }
+  if (!cur.empty()) out.push_back(cur);
+  return out;
+}
+std::string TokenKey(const std::string& t) {
+  const size_t eq = t.find('=');
+  return eq == std::string::npos ? t : t.substr(0, eq);
+}
+std::string TokenValue(const std::string& t) {
+  const size_t eq = t.find('=');
+  return eq == std::string::npos ? std::string() : t.substr(eq + 1);
+}
+std::string ReadSmallFile(const char* name, bool* exists = nullptr) {
+  std::string out;
+  FILE* f = std::fopen(name, "rb");
+  if (exists) *exists = f != nullptr;
+  if (!f) return out;
+  char buf[512];
+  size_t n;
+  while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0 && out.size() < 4096) out.append(buf, n);
+  std::fclose(f);
+  return out;
+}
+// Written to a temporary file and moved over the old one, so the GPU thread
+// never reads a half-written file.
+void WriteFileAtomic(const char* name, const std::string& text) {
+  const std::string tmp = std::string(name) + ".tmp";
+  if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
+    std::fwrite(text.data(), 1, text.size(), f);
+    std::fclose(f);
+#ifdef _WIN32
+    if (!MoveFileExA(tmp.c_str(), name, MOVEFILE_REPLACE_EXISTING)) std::remove(tmp.c_str());
+#else
+    std::rename(tmp.c_str(), name);
+#endif
+  }
+}
+
+constexpr const char* kLightStyles[] = {"off", "classic", "subtle", "modern", "cinematic"};
+constexpr int kLightStyleCount = 5;
+constexpr int kLightStyleDefault = 3;  // modern = scene_post.cpp's default preset
+constexpr float kExposures[] = {0.8f, 0.9f, 1.0f, 1.1f, 1.2f};
+
+// One menu choice per row; 0 = "Default" (whatever the style sets) except
+// for Style itself and Exposure (index 2 = 1.0 = default).
+struct Lighting {
+  int style = kLightStyleDefault;
+  int ao = 0;        // Default / Off / Low / High
+  int bloom = 0;     // Default / Off / Low / High
+  int exposure = 2;  // -2 .. +2
+  int haze = 0;      // Default / Off / Heavy
+};
+// Keys the menu owns (removed from the file before it adds its own).
+bool LightingKey(const std::string& k) {
+  return k == "preset" || k == "noao" || k == "ao" || k == "ao_strength" || k == "nobloom" || k == "bloom" ||
+         k == "bloom_strength" || k == "exposure" || k == "nohaze" || k == "haze";
+}
+bool Near(float a, float b) { return std::fabs(a - b) < 0.01f; }
+
+Lighting ReadLighting() {
+  Lighting l;
+  bool exists = false;
+  const std::string text = ReadSmallFile("scene_post", &exists);
+  if (!exists || FileExists("scene_post.off")) l.style = 0;
+  for (const std::string& t : SplitTokens(text)) {
+    const std::string k = TokenKey(t), v = TokenValue(t);
+    const float f = v.empty() ? 0.0f : float(std::atof(v.c_str()));
+    if (k == "preset" && l.style != 0) {
+      for (int i = 1; i < kLightStyleCount; ++i)
+        if (v == kLightStyles[i]) l.style = i;
+    } else if (k == "noao") {
+      l.ao = 1;
+    } else if (k == "ao_strength") {
+      l.ao = Near(f, 0.8f) ? 2 : Near(f, 2.0f) ? 3 : l.ao;
+    } else if (k == "nobloom") {
+      l.bloom = 1;
+    } else if (k == "bloom_strength") {
+      l.bloom = Near(f, 0.12f) ? 2 : Near(f, 0.55f) ? 3 : l.bloom;
+    } else if (k == "exposure") {
+      for (int i = 0; i < 5; ++i)
+        if (Near(f, kExposures[i])) l.exposure = i;
+    } else if (k == "nohaze") {
+      l.haze = 1;
+    } else if (k == "haze") {
+      if (Near(f, 0.6f)) l.haze = 2;
+    }
+  }
+  return l;
+}
+
+void WriteLighting(const Lighting& l) {
+  // Keep the tokens the menu doesn't own (tuning such as ao_radius=40).
+  // Style Off keeps the preset that was set, so switching back on restores it.
+  std::string text, preset = kLightStyles[l.style == 0 ? kLightStyleDefault : l.style];
+  for (const std::string& t : SplitTokens(ReadSmallFile("scene_post"))) {
+    if (!LightingKey(TokenKey(t))) text += t + " ";
+    else if (l.style == 0 && TokenKey(t) == "preset" && !TokenValue(t).empty()) preset = TokenValue(t);
+  }
+  text += "preset=" + preset;
+  static const char* const kAo[] = {"", " noao", " ao_strength=0.8", " ao_strength=2.0"};
+  static const char* const kBloom[] = {"", " nobloom", " bloom_strength=0.12", " bloom_strength=0.55"};
+  static const char* const kHaze[] = {"", " nohaze", " haze=0.6"};
+  text += kAo[l.ao < 0 || l.ao > 3 ? 0 : l.ao];
+  text += kBloom[l.bloom < 0 || l.bloom > 3 ? 0 : l.bloom];
+  if (l.exposure != 2 && l.exposure >= 0 && l.exposure < 5) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), " exposure=%.2f", kExposures[l.exposure]);
+    text += buf;
+  }
+  text += kHaze[l.haze < 0 || l.haze > 2 ? 0 : l.haze];
+  text += "\n";
+  WriteFileAtomic("scene_post", text);
+  // Style Off: scene_post.off wins in the SDK (the file keeps the settings).
+  SetFileExists("scene_post.off", l.style == 0);
+}
+template <typename F>
+void ChangeLighting(F change) {
+  Lighting l = ReadLighting();
+  change(l);
+  WriteLighting(l);
 }
 
 struct Row {
@@ -207,9 +392,21 @@ std::vector<Row>& Rows() {
            std::fclose(f);
          }
          if (scale == g_running_scale) return;
+         // While running only the D3D12 driver can change it (another driver: from the next start).
+         using SetScaleFn = void (*)(uint32_t, uint32_t);
+         HMODULE gpu = GetModuleHandleW(native_renderer_bridge::kGpuModule);
+         auto set_scale = gpu ? reinterpret_cast<SetScaleFn>(reinterpret_cast<void*>(
+                                    GetProcAddress(gpu, "RexSetDrawResolutionScale")))
+                              : nullptr;
+         if (!set_scale) {
+           REXLOG_INFO("Resolution: {}x from the next start (the GPU driver cannot change it while running)",
+                       scale);
+           return;
+         }
          g_running_scale = scale;
-         rex::cvar::SetFlagByName("draw_resolution_scale_x", std::to_string(scale));
-         rex::cvar::SetFlagByName("draw_resolution_scale_y", std::to_string(scale));
+         sr::SetSetting("gpu.resolution_scale_x", std::to_string(scale));
+         sr::SetSetting("gpu.resolution_scale_y", std::to_string(scale));
+         set_scale(uint32_t(scale), uint32_t(scale));
        },
        true},
       {"Display Mode", {"Fullscreen", "Windowed"},
@@ -219,17 +416,19 @@ std::vector<Row>& Rows() {
          if (g_host.set_fullscreen) g_host.set_fullscreen(c == 0);
        },
        false},
+      // V-Sync: whether each present waits for the display. The game's own
+      // vertical blanks (gpu.vsync) stay on either way (main.cpp).
       {"V-Sync", {"Off", "On"},
-       [] { return rex::cvar::GetFlagByName("present_vsync") == "true" ? 1 : 0; },
+       [] { return sr::GetSetting("gpu.xenos.sr_present_vsync") == "true" ? 1 : 0; },
        [](int c) {
          SetFileExists("vsync", c == 1);
-         rex::cvar::SetFlagByName("present_vsync", c == 1 ? "true" : "false");
+         sr::SetSetting("gpu.xenos.sr_present_vsync", c == 1 ? "true" : "false");
        },
        false},
-      {"Frame Rate Cap", {"30", "60", "90", "120", "Unlimited"},
+      {"Frame Rate Cap", {"30", "60", "90", "120", "144", "Unlimited"},
        [] {
          const int cap = sr::g_fps_cap.load(std::memory_order_relaxed);
-         for (int i = 0; i < 5; ++i)
+         for (int i = 0; i < int(std::size(kFpsCaps)); ++i)
            if (kFpsCaps[i] == cap) return i;
          return 1;
        },
@@ -276,6 +475,16 @@ std::vector<Row>& Rows() {
          SetGuestShadowSetting(v);
        },
        false},
+      {"Draw Distance", {"Original", "Far", "Farthest"},
+       [] { return g_draw_distance; },
+       [](int c) {
+         if (FILE* f = std::fopen("draw_distance.txt", "wb")) {
+           std::fprintf(f, "%d\n", c);
+           std::fclose(f);
+         }
+         SetGuestDrawDistance(sr::GuestBase(), c);
+       },
+       false},
       {"Aim Assist", {"Off", "On"},
        [] { return AimAssistOn() ? 1 : 0; },
        [](int c) {
@@ -285,7 +494,7 @@ std::vector<Row>& Rows() {
          } else if (FILE* f = std::fopen("aim_assist_off", "wb")) {
            std::fclose(f);
          }
-         SetGuestAimAssist(REX_KERNEL_STATE()->memory()->virtual_membase(), g_aim_assist == 1);
+         SetGuestAimAssist(sr::GuestBase(), g_aim_assist == 1);
        },
        false},
       {"Mouse Sensitivity", {"0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0", "4.0"},
@@ -304,6 +513,22 @@ std::vector<Row>& Rows() {
          }
        },
        false},
+      // Lighting (scene_post, see the top of the file).
+      {"Lighting Style", {"Off", "Classic", "Subtle", "Modern", "Cinematic"},
+       [] { return ReadLighting().style; },
+       [](int c) { ChangeLighting([c](Lighting& l) { l.style = c; }); }, false},
+      {"Ambient Occlusion", {"Default", "Off", "Low", "High"},
+       [] { return ReadLighting().ao; },
+       [](int c) { ChangeLighting([c](Lighting& l) { l.ao = c; }); }, false},
+      {"Bloom", {"Default", "Off", "Low", "High"},
+       [] { return ReadLighting().bloom; },
+       [](int c) { ChangeLighting([c](Lighting& l) { l.bloom = c; }); }, false},
+      {"Exposure", {"-2", "-1", "0", "+1", "+2"},
+       [] { return ReadLighting().exposure; },
+       [](int c) { ChangeLighting([c](Lighting& l) { l.exposure = c; }); }, false},
+      {"Haze", {"Default", "Off", "Heavy"},
+       [] { return ReadLighting().haze; },
+       [](int c) { ChangeLighting([c](Lighting& l) { l.haze = c; }); }, false},
   };
   return rows;
 }
@@ -313,7 +538,7 @@ bool g_built = false;        // guest memory set up
 // The game's widescreen flag: off below 16:10, as on a 4:3 TV.
 bool g_widescreen_off = sr::AspectRatioValue() < 1.5f;
 
-uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + (a >= 0xE0000000u ? 0x1000u : 0u); }
+uint8_t* Host(uint8_t* base, uint32_t a) { return base + a + SrHostOffset(a); }
 void W32(uint8_t* base, uint32_t a, uint32_t v) {
   const uint32_t be = __builtin_bswap32(v);
   std::memcpy(Host(base, a), &be, 4);
@@ -338,7 +563,7 @@ uint32_t PutText(uint8_t* base, uint32_t& at, const std::string& text) {
 bool EnsureMemory(uint8_t* base) {
   if (g_built) return true;
   auto& rows = Rows();
-  const uint32_t block = REX_KERNEL_STATE()->memory()->SystemHeapAlloc(kRowMemory * uint32_t(rows.size()));
+  const uint32_t block = sr::SystemHeapAlloc(kRowMemory * uint32_t(rows.size()));
   if (!block) return false;
   std::memset(Host(base, block), 0, kRowMemory * rows.size());
   for (size_t r = 0; r < rows.size(); ++r) {
@@ -394,7 +619,9 @@ void sr::ApplyStartupGraphics(bool weak_gpu) {
     std::fclose(f);
   }
   SetGuestShadowSetting(uint32_t(shadows));
-  SetGuestAimAssist(REX_KERNEL_STATE()->memory()->virtual_membase(), AimAssistOn());
+  SetGuestDrawDistance(sr::GuestBase(), ReadDrawDistance());
+  REXLOG_INFO("Draw distance: {}", g_draw_distance == 2 ? "farthest (2x)" : g_draw_distance == 1 ? "far (1.33x)" : "original");
+  SetGuestAimAssist(sr::GuestBase(), AimAssistOn());
   REXLOG_INFO("Aim assist: {}", AimAssistOn() ? "on" : "off (aim_assist_off)");
   REXLOG_INFO("Shadows: {} ({})",
               shadows == 2 ? "High" : shadows == 3 ? "Low (shadow maps only)" : shadows == 1 ? "stencil only" : "Off",
@@ -416,6 +643,20 @@ void sr::SetDefaultResScale(int scale) {
 void sr::SetOptionsHost(OptionsHost host) {
   std::lock_guard<std::recursive_mutex> lock(g_mutex);
   g_host = std::move(host);
+}
+
+void sr::RequestQuit() {
+  std::function<void()> close_window;
+  {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    close_window = g_host.close_window;
+  }
+  if (!close_window) {
+    REXLOG_WARN("Quit requested, but there is no window to close");
+    return;
+  }
+  REXLOG_INFO("Quit requested: closing the window");
+  close_window();
 }
 
 // Row adder: after the game's Mini Map View row, add ours.
@@ -443,7 +684,7 @@ PPC_FUNC(sub_8228BAB0) {
   W32(base, 0x8370EB28u, 0);
   for (Row& row : Rows()) {
     BuildItem(base, row);
-    rex::CallFrame frame(ctx);
+    sr::CallFrame frame(ctx);
     frame.ctx.r3.u64 = row.label_text;
     frame.ctx.r4.u64 = row.item;
     frame.ctx.r5.u64 = 0;
@@ -474,10 +715,12 @@ void sr::OptionsMenuPoll(uint8_t* base) {
     presenter_set = true;
     const bool own = g_aspect_running == kAspectDefault && g_frame_running < 0;
     const bool four_three = g_frame_running >= 0;
-    rex::cvar::SetFlagByName("present_aspect_x",
-                             std::to_string(own ? 0 : four_three ? 4 : kAspects[g_aspect_running].x));
-    rex::cvar::SetFlagByName("present_aspect_y",
-                             std::to_string(own ? 0 : four_three ? 3 : kAspects[g_aspect_running].y));
+    // gpu.xenos.present_aspect: "W:H", empty = the video mode's own shape.
+    sr::SetSetting("gpu.xenos.present_aspect",
+                   own ? std::string()
+                       : four_three ? std::string("4:3")
+                                    : std::to_string(kAspects[g_aspect_running].x) + ":" +
+                                          std::to_string(kAspects[g_aspect_running].y));
   }
   // Widescreen: the game sets the flag once at start-up from the video mode
   // (1 for 16:9). Aspect ratios below 16:10 force 0.
@@ -515,7 +758,7 @@ constexpr uint32_t kMenuPointer = 0x8370DDC4u;    // lis 0x8371, -8764: current 
 constexpr uint32_t kInputLeft = 39, kInputRight = 40;
 
 bool GuestBool(PPCContext& parent, uint8_t* base, void (*fn)(PPCContext&, uint8_t*), uint32_t arg) {
-  rex::CallFrame frame(parent);
+  sr::CallFrame frame(parent);
   frame.ctx.r3.u64 = arg;
   fn(frame.ctx, base);
   return (frame.ctx.r3.u32 & 0xFF) != 0;
@@ -544,7 +787,7 @@ PPC_FUNC(sub_82347BD0) {
       const bool left = GuestBool(ctx, base, __imp__sub_8216ED48, kInputLeft);
       const bool right = !left && GuestBool(ctx, base, __imp__sub_8216ED48, kInputRight);
       if (left || right) {
-        rex::CallFrame frame(ctx);
+        sr::CallFrame frame(ctx);
         frame.ctx.r3.u64 = row.item;
         frame.ctx.r4.u64 = 1;
         if (left) __imp__sub_82292CC8(frame.ctx, base);

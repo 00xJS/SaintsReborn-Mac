@@ -54,6 +54,10 @@ Double-click **Update Saints Reborn** in the `SaintsReborn` folder in your
 home folder. Your saves and mod list are kept. New versions are announced on
 the [releases page](https://github.com/00xJS/SaintsReborn-Mac/releases).
 
+The December 2026 update moves the game to a newer base, so the first update
+rebuilds everything and takes about as long as a first install. Mods with their
+own code (a `.dll`) need a version made for Saints Reborn 1.3 or later.
+
 ## Playing
 
 An Xbox controller works as on the console, and keyboard and mouse are fully
@@ -61,12 +65,14 @@ supported. Controls, mods and co-op are the same as in Saints Reborn: see the
 [Saints Reborn README](https://github.com/whompay/SaintsReborn#playing).
 
 Useful keys, no fn needed: **Option+Enter** fullscreen / window, **`** (the key
-under Esc) frame rate counter, **P** frame rate cap (30 / 60 / 90 / 120 / off),
+under Esc) frame rate counter, **P** frame rate cap (30 / 60 / 90 / 120 / 144 / off),
 **V** first person view. F11, F1 and F10 do the same as on Windows.
 
-Saves are in `~/SaintsReborn/dist/game`.
+Saves are in `~/SaintsReborn/dist/user`. Versions before the December 2026
+update kept them in `dist/game`; the game copies them over the first time it
+starts.
 
-On a Mac the game draws at its native resolution with anti-aliasing (FXAA)
+On a Mac the game draws at 1x resolution with anti-aliasing (FXAA)
 and a little sharpening. To change that, put files next to `saintsrow.exe` in
 `dist`: `aa.txt` containing `none`, `fxaa` or `fxaa_extreme`, and `look.txt`
 containing `off` (or the 14 picture values that mods use with `set_look`).

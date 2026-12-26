@@ -575,6 +575,7 @@ inline void DigestDiff(const std::vector<uint32_t>& owner_ids, const std::vector
 // breaks ties among updates (a fair queue per band keeps those from
 // starving, see Scheduler). Bands by distance to the member's eye: 20 / 10 /
 // 2 Hz targets, proportional shares when short.
+constexpr float kPrioMission = 2000.0f;   // a mission's own people before any passer-by, however near: a kill target must not be the one left out
 constexpr float kPrioDist = -10.0f, kPrioCone = 500.0f, kPrioModel = 200.0f, kConeDot = 0.97f, kConeNear = 10.0f;
 constexpr uint32_t kAgeDiv = 10;
 constexpr uint32_t kTickMs = 50;
@@ -924,7 +925,9 @@ inline uint8_t HandPick(HandHyst& h, float d_own, const HandView* v, int n, cons
   for (int i = 0; i < n; ++i) if (v[i].ok && v[i].d <= r.keep && (best < 0 || v[i].d < v[best].d || (v[i].d == v[best].d && v[i].slot < v[best].slot))) best = i;
   if (best < 0) { h.slot = 0xFF; h.since = 0; return 0xFF; }
   const uint8_t s = v[best].slot;
-  if (d_own > kHandUrgentPart * r.ring) { if (urgent) *urgent = true; return s; }
+  // (Urgent only to a game that is nearer and not past that part of its own ring: two players standing
+  // together passed an object 72-75 m from both back and forth without end, each urgent for the other.)
+  if (d_own > kHandUrgentPart * r.ring && v[best].d < d_own && v[best].d <= kHandUrgentPart * r.ring) { if (urgent) *urgent = true; return s; }
   if (v[best].d + r.margin > d_own) { h.slot = 0xFF; h.since = 0; return 0xFF; }
   if (h.slot != s) { h.slot = s; h.since = now; return 0xFF; }
   if (now - h.since < kHandHoldMs || (h.last && now - h.last < kHandEveryMs)) return 0xFF;
@@ -1278,7 +1281,7 @@ class Scheduler {
       const float d = Dist(e.pos, m.eye);
       const bool cone = d < kConeNear || InCone(m.eye, m.fwd, e.pos, d);
       const uint64_t age = o.created ? now - o.last_sent : 0;
-      float prio = kPrioDist * d + (cone ? kPrioCone : 0) + float(age) / kAgeDiv;
+      float prio = kPrioDist * d + (cone ? kPrioCone : 0) + float(age) / kAgeDiv + (e.kind == kKindMissionPerson ? kPrioMission : 0);
       if (!o.created && !IsCar(e.kind) && m.HasModel(e.model)) prio += kPrioModel;
       Cand c{&e, &o, prio, d, 0, BandOf(d), 0, 0, e.local, 0, false, false, false, false, false, false, size_t(-1)};
       c.seated = e.car && reg.Find(e.car);   // (a car that is gone: on foot until its own hook says otherwise)
