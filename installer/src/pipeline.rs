@@ -153,15 +153,14 @@ pub fn run_all(r: &Reporter, o: &Options) -> Result<String> {
     platform::ensure_vc_runtime(r, &downloads)?;
 
     let branch = update::branch(&dir, o.branch.as_deref())?;
-    let updated = get_source(r, &tc, &dir, &branch)?;
+    get_source(r, &tc, &dir, &branch)?;
     update::remember_branch(&dir, &branch);
     update::ensure_current_setup(r, &dir, &downloads, o.cli)?;
     let dist = dir.join("dist");
     let build = dir.join("build");
-    let ready = dist.join("saintsrow.exe").exists() && dist.join("WhompaysModLoader.exe").exists();
     let stamps = Stamps(build.join("stamps"));
-    let toolchain_current = stamps.done("toolchain", config::TOOLCHAIN_ID);
-    if !updated && ready && toolchain_current && !o.force && o.game == GameSource::None {
+    let head = source_commit(&tc, &dir);
+    if game_is_current(&dist, &stamps, &head) && !o.force && o.game == GameSource::None {
         r.status("Checking the online play files");
         let commit = sdk_commit(&dir);
         if let Err(e) = online::install(r, &dir, &dist, &commit, &downloads) {
@@ -170,7 +169,11 @@ pub fn run_all(r: &Reporter, o: &Options) -> Result<String> {
         finish(r, o, &dir);
         return Ok("Saints Reborn is already up to date.".into());
     }
+    stamps.clear("built");
     build_game(r, &tc, o, &dir, &downloads)?;
+    if !head.is_empty() {
+        stamps.mark("built", &head)?;
+    }
     finish(r, o, &dir);
     Ok(if o.update {
         "Saints Reborn is updated."
@@ -178,6 +181,26 @@ pub fn run_all(r: &Reporter, o: &Options) -> Result<String> {
         "Saints Reborn is installed."
     }
     .into())
+}
+
+/// The commit of the source in `dir`; empty when git can't tell.
+fn source_commit(tc: &Toolchain, dir: &Path) -> String {
+    let mut c = tc.env.command(&tc.git);
+    c.arg("-C").arg(dir).args(["rev-parse", "HEAD"]);
+    capture(&mut c).unwrap_or_default().trim().to_string()
+}
+
+/// True when the game in `dist` was built from the source commit `head`. The
+/// source being the latest is not enough: a run that stopped after the
+/// download (a failed build, or a Setup that handed over to a newer one,
+/// update.rs) leaves the new source next to the old game. Installs from before
+/// the "built" stamp are built once more, which only redoes what changed.
+fn game_is_current(dist: &Path, stamps: &Stamps, head: &str) -> bool {
+    !head.is_empty()
+        && stamps.done("built", head)
+        && stamps.done("toolchain", config::TOOLCHAIN_ID)
+        && dist.join("saintsrow.exe").exists()
+        && dist.join("WhompaysModLoader.exe").exists()
 }
 
 /// For CI: the toolchain, the SDK and the recompiler only (no game files
@@ -223,8 +246,8 @@ fn finish(r: &Reporter, o: &Options, dir: &Path) {
     r.progress(Some(1.0));
 }
 
-/// Returns true when the source changed (new install or new patches).
-fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path, branch: &str) -> Result<bool> {
+/// Downloads the source (new install) or brings it to the branch's newest commit.
+fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path, branch: &str) -> Result<()> {
     let git = |args: &[&str]| {
         let mut c = tc.env.command(&tc.git);
         c.arg("-C").arg(dir).args(args);
@@ -268,7 +291,7 @@ fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path, branch: &str) -> Result<
                 "Source code is already the latest version ({}).",
                 short(&after)
             ));
-            return Ok(false);
+            return Ok(());
         }
         run(
             r,
@@ -287,7 +310,7 @@ fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path, branch: &str) -> Result<
             },
             short(&after)
         ));
-        return Ok(true);
+        return Ok(());
     }
     r.status("Downloading the Saints Reborn source code");
     let tmp = dir.join(".download");
@@ -310,7 +333,7 @@ fn get_source(r: &Reporter, tc: &Toolchain, dir: &Path, branch: &str) -> Result<
         fs::rename(e.path(), dir.join(e.file_name()))?;
     }
     fsx::remove_dir(&tmp)?;
-    Ok(true)
+    Ok(())
 }
 
 fn short(sha: &str) -> String {
@@ -1395,4 +1418,32 @@ fn make_glyphs(
         .arg(root.join("tools").join("glyphgen").join("art.txt"))
         .arg(dist.join("kbm_ui.bin"));
     run(r, c, "glyphgen", |_| {})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_downloaded_but_unbuilt_update_is_not_current() {
+        let root = std::env::temp_dir().join(format!("sr-setup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dist = root.join("dist");
+        let stamps = Stamps(root.join("build").join("stamps"));
+        fs::create_dir_all(&dist).unwrap();
+        fs::create_dir_all(&stamps.0).unwrap();
+        fs::write(dist.join("saintsrow.exe"), "x").unwrap();
+        fs::write(dist.join("WhompaysModLoader.exe"), "x").unwrap();
+        stamps.mark("toolchain", config::TOOLCHAIN_ID).unwrap();
+        // An install from before the stamp, then a finished build.
+        assert!(!game_is_current(&dist, &stamps, "aaa"));
+        stamps.mark("built", "aaa").unwrap();
+        assert!(game_is_current(&dist, &stamps, "aaa"));
+        // The source moved on, the game did not.
+        assert!(!game_is_current(&dist, &stamps, "bbb"));
+        assert!(!game_is_current(&dist, &stamps, ""));
+        fs::remove_file(dist.join("saintsrow.exe")).unwrap();
+        assert!(!game_is_current(&dist, &stamps, "aaa"));
+        let _ = fs::remove_dir_all(&root);
+    }
 }
